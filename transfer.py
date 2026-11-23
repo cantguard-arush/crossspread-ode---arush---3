@@ -345,7 +345,7 @@ def git_info():
 
 
 def prereg_spec(args):
-    return {
+    spec = {
         "margin_frac": pl.PD_MARGIN_FRAC,
         "rule": RULE,
         "rule_thresholds": {"transfer_min_improvement": pl.PD_MARGIN_FRAC, "ci_lower_must_exceed": 0.0},
@@ -369,6 +369,9 @@ def prereg_spec(args):
         "min_cell": MIN_CELL,
         "clinical": CLINICAL_SPEC,
     }
+    if getattr(args, "pd_max_years", None) is not None:
+        spec["pd_max_years"] = args.pd_max_years
+    return spec
 
 
 def write_prereg(spec, path):
@@ -414,15 +417,17 @@ def load_ppmi(path, region_order):
     return pts
 
 
-def load_cohorts(ad_source, pd_source):
+def load_cohorts(ad_source, pd_source, pd_max_years=None):
     if ad_source == "synthetic":
         assert pd_source == "synthetic", "synthetic AD pairs only with synthetic PD"
         gt, W, L, ad, pdp, _, _ = pl.load_and_validate("synthetic")
+        pdp = pl.filter_pd_window(pdp, pd_max_years)
         return gt, W, L, ad, pdp
     assert pd_source == "ppmi", "real AD pairs only with real PD (ppmi)"
     gt, W, L, ad_raw, _, _, _ = pl.load_and_validate(ad_source)
     ad, _ = pl.atrophy_score_normalize_patients(ad_raw, f"{ad_source} AD")
     pdp = load_ppmi(pl.REAL_DIR / PPMI_PD_NAME, gt["region_order"])
+    pdp = pl.filter_pd_window(pdp, pd_max_years)
     return gt, W, L, ad, pdp
 
 
@@ -468,7 +473,7 @@ def run(args):
         return write_prereg(spec, path)
     if not gate(spec, path):
         return 1
-    gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source)
+    gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source, getattr(args, "pd_max_years", None))
     ad_tr, ad_va, ad_te = pl.patient_split(len(ad))
     pd_tr, pd_va, pd_te = pl.patient_split(len(pdp))
     print(f"\n[TRANSFER SPLITS] AD train={len(ad_tr)} val={len(ad_va)} test={len(ad_te)} | PD train={len(pd_tr)} val={len(pd_va)} test={len(pd_te)}")

@@ -1,0 +1,235 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from argparse import Namespace
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import numpy as np
+from scipy.integrate import solve_ivp
+from scipy.stats import spearmanr
+import pipeline as pl
+import transfer as tf
+
+HERE = Path(__file__).resolve().parent
+BASELINE = HERE.parent / "baseline"
+TOL = 1e-9
+ID_PATTERNS = [r"(AD|PD)_\d{3}", r"OAS3\d+", r"\d{3}_S_\d{4}", r"PPMI\d+"]
+
+
+def quiet(fn, *a, **kw):
+    with redirect_stdout(StringIO()):
+        return fn(*a, **kw)
+
+
+def data():
+    gt, W, L, ad, pdp, _, _ = quiet(pl.load_and_validate, "synthetic")
+    return gt, W, L, ad, pdp
+
+
+def close(x, y):
+    return abs(x - y) <= TOL * max(1.0, abs(y))
+
+
+def simulate(L, gt, k, a, cs, times, noise, seed):
+    rng = np.random.RandomState(seed)
+    seeds = [gt["region_order"].index(r) for r in gt["AD"]["seeds"]]
+    out = []
+    for i, c in enumerate(cs):
+        x0 = np.zeros(82)
+        x0[seeds] = np.clip(rng.normal(0.3, 0.05), 0.05, 0.6)
+        sol = solve_ivp(lambda t, x: c * (-k * (L @ x) + a * x * (1 - x)), (0, times[-1]), x0, t_eval=times, rtol=1e-10, atol=1e-12)
+        v = sol.y.T if noise == 0 else np.clip(sol.y.T + rng.normal(0, noise, sol.y.T.shape), 0, 1)
+        out.append({"patient_id": f"GEN_{i}", "times": np.array(times, dtype=np.float64), "values": v})
+    return out
+
+
+def test_c_identity():
+    gt, W, L, ad, pdp = data()
+    base = json.loads((BASELINE / "baseline.json").read_text())
+    tr, te = np.array(base["split"]["train"]), np.array(base["split"]["test"])
+    worst = 0.0
+    for name, pts in (("AD", ad), ("PD", pdp)):
+        for c in (None, 1.0):
+            for key, fn in (("ndm", pl.fit_ndm), ("fkpp", pl.fit_fkpp)):
+                got = quiet(fn, pts, L, tr, te, name, c=c)
+                if name == "AD" and c is None and key == "fkpp":
+                    live_h = got[4]
+                for g, b in zip(got, base[name][key]):
+                    assert close(g, b), f"{name} {key} c={c}: {g!r} != {b!r}"
+                    worst = max(worst, abs(g - b))
+    fr = quiet(tf.fit_rates, ad, L, tr)
+    assert close(fr["k"], base["AD"]["fkpp"][0]) and close(fr["a"], base["AD"]["fkpp"][1]), "transfer.fit_rates != fit_fkpp"
+    fr1 = quiet(tf.fit_rates, ad, L, tr, c=1.0, free=("k", "a"))
+    assert close(fr1["k"], base["AD"]["fkpp"][0]) and close(fr1["a"], base["AD"]["fkpp"][1]), "fit_rates c=1 != fit_fkpp"
+    pp = tf.per_patient(tf.evaluate([ad[i] for i in te], L, fr["k"], fr["a"]), len(te))
+    agg = pp["hm"].sum() / pp["n"].sum()
+    assert abs(agg - live_h) <= TOL * live_h, f"evaluate t>0 Huber {agg!r} != {live_h!r}"
+    return f"8 pipeline fits (c=None and c=1.0) + fit_rates + evaluate match baseline; max abs diff {worst:.1e}"
+
+
+def test_c_recovery():
+    gt, W, L, ad, pdp = data()
+    k, a = gt["AD"]["k"], gt["AD"]["a"]
+    times = [0.0, 1.0, 2.0, 3.0]
+    clean = simulate(L, gt, k, a, [2.5] * 40, times, 0.0, 1)
+    rng = np.random.RandomState(1)
+    noisy = [dict(p, values=p["values"] + rng.normal(0, 0.02, p["values"].shape)) for p in clean]
+    clipped = [dict(p, values=np.clip(p["values"], 0, 1)) for p in noisy]
+    got = {}
+    for name, pts in (("clean", clean), ("noise", noisy), ("noise+clip", clipped)):
+        got[name] = quiet(tf.fit_rates, pts, L, np.arange(40), k=k, a=a, c=1.0, free=("c",), n_epochs=300)["c"]
+    assert abs(got["clean"] - 2.5) / 2.5 < 0.01, f"noise-free cohort c {got['clean']:.4f} vs 2.5"
+    assert abs(got["noise"] - 2.5) / 2.5 < 0.05, f"noisy (unclipped) cohort c {got['noise']:.4f} vs 2.5"
+    rng = np.random.RandomState(2)
+    cs = np.exp(rng.normal(np.log(1.5), 0.4, 60))
+    pts = simulate(L, gt, k, a, cs, times, 0.02, 3)
+    est = quiet(tf.fit_patient_clock, pts, L, k, a, 1.5, 0.0, 4, n_epochs=300)
+    rho = spearmanr(cs, est).correlation
+    assert rho > 0.8, f"per-patient Spearman {rho:.3f}"
+    return (f"c true 2.5: clean {got['clean']:.4f}, noise {got['noise']:.4f}; per-patient Spearman {rho:.3f} (n=60). "
+            f"KNOWN BIAS (reported, not asserted): noise clipped at 0 gives {got['noise+clip']:.4f}")
+
+
+def test_null_worse():
+    gt, W, L, ad, pdp = data()
+    ad_tr, _, _ = pl.patient_split(len(ad))
+    pd_tr, _, pd_te = pl.patient_split(len(pdp))
+    test = [pdp[i] for i in pd_te]
+    real = quiet(tf.null_trial, ad, pdp, L, ad_tr, pd_tr, test, n_epochs=200)
+    rng = np.random.RandomState(tf.NULL_SEED)
+    nulls = []
+    for _ in range(3):
+        wn, sc = tf.shuffle_connectome(W, rng)
+        nulls.append(quiet(tf.null_trial, ad, pdp, tf.laplacian(wn), ad_tr, pd_tr, test, n_epochs=200)["improvement"])
+    assert real["improvement"] > max(nulls), f"real {real['improvement']:.4f} vs nulls {nulls}"
+    return f"real {100 * real['improvement']:+.2f}% > nulls {[round(100 * v, 2) for v in nulls]} (each null refit AD k,a; strength corr last {sc:.3f})"
+
+
+def test_classify():
+    m = pl.PD_MARGIN_FRAC
+    cases = [((m, 0.001), "transfer"), ((0.05, 0.01), "transfer"), ((m - 1e-9, 0.001), "partial"), ((0.01, 0.0), "none"),
+             ((0.05, 0.0), "none"), ((0.05, -0.01), "none"), ((-0.01, -0.03), "none"), ((0.001, 1e-6), "partial")]
+    for (imp, lo), want in cases:
+        assert tf.classify(imp, lo) == want, f"classify({imp}, {lo}) = {tf.classify(imp, lo)} != {want}"
+    return f"{len(cases)} boundary cases"
+
+
+def test_gate():
+    args = Namespace(ad_source="synthetic", pd_source="synthetic", n_null=2, n_refit=3)
+    spec = tf.prereg_spec(args)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "prereg.json"
+        assert not quiet(tf.gate, spec, p), "gate passed with no prereg.json"
+        assert quiet(tf.write_prereg, spec, p) == 0
+        assert quiet(tf.gate, spec, p), "gate refused a matching prereg.json"
+        reg = json.loads(p.read_text())
+        assert reg["margin_frac"] == 0.02 and reg["primary_condition"] == "clock_only"
+        assert reg["ad_indomain_reference"] == {"value": 0.035, "note": "reference only, not a threshold"}
+        assert reg["clinical"]["summary"] == "N=2 primary, N=3 sensitivity, primary model without slope"
+        for key, val in (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot")):
+            bad = dict(reg, **{key: val})
+            p.write_text(json.dumps(bad))
+            assert not quiet(tf.gate, spec, p), f"gate passed with changed {key}"
+        before = p.read_text()
+        assert quiet(tf.write_prereg, spec, p) == 1 and p.read_text() == before, "prereg.json overwritten"
+    return "refuses missing, refuses 4 single-field changes, never overwrites, accepts match"
+
+
+def test_r_change():
+    gt, W, L, ad, pdp = data()
+    k, a = gt["AD"]["k"], gt["AD"]["a"]
+    pts = simulate(L, gt, k, a, [1.0] * 12, [0.0, 1.0, 2.0, 3.0], 0.0, 5)
+    s = tf.summarize(tf.per_patient(tf.evaluate(pts, L, k, a), len(pts)))
+    assert s["r_change"] > 0.9999, f"noise-free r {s['r_change']}"
+    zero = {key: np.ones(12) if key in ("n", "nr", "hp") else np.zeros(12) for key in tf.STATS}
+    zero["so"], zero["soo"] = np.arange(12.0), np.arange(12.0) ** 2 + 1
+    assert tf.summarize(zero)["r_change"] is None, "zero predicted change must give r n/a"
+    small = tf.summarize(tf.per_patient(tf.evaluate(pts[:9], L, k, a), 9))
+    assert small.get("suppressed"), "9 patients not suppressed"
+    return f"noise-free r={s['r_change']:.6f}; zero-change prediction gives n/a; 9-patient cell suppressed"
+
+
+def test_self_tests():
+    env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE")
+    out = []
+    for script in ("transfer.py",):
+        r = subprocess.run([sys.executable, script, "--self-test"], cwd=HERE, capture_output=True, text=True, env=env)
+        assert r.returncode == 0, f"{script} --self-test failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
+        out.append(script)
+    return "passed: " + ", ".join(out)
+
+
+def test_transfer_end_to_end_ids():
+    gt, W, L, ad, pdp = data()
+    ids = [str(p["patient_id"]) for p in ad + pdp]
+    env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = [sys.executable, "pipeline.py", "--mode", "transfer", "--ad-source", "synthetic", "--pd-source", "synthetic",
+                "--n-null", "1", "--n-refit", "2", "--results-dir", tmp]
+        r0 = subprocess.run(base, cwd=HERE, capture_output=True, text=True, env=env)
+        assert r0.returncode == 1 and "missing" in r0.stdout, "transfer ran without prereg.json"
+        r1 = subprocess.run(base + ["--write-prereg"], cwd=HERE, capture_output=True, text=True, env=env)
+        assert r1.returncode == 0, r1.stdout[-2000:] + r1.stderr[-2000:]
+        r2 = subprocess.run(base, cwd=HERE, capture_output=True, text=True, env=env)
+        assert r2.returncode == 0, r2.stdout[-3000:] + r2.stderr[-3000:]
+        texts = {"stdout": r0.stdout + r1.stdout + r2.stdout + r2.stderr}
+        for f in Path(tmp).iterdir():
+            texts[f.name] = f.read_text()
+        assert {"prereg.json", "summary.json", "summary.md"} <= set(texts), f"missing outputs: {sorted(texts)}"
+        hits = [(name, pat) for name, t in texts.items() for pat in ID_PATTERNS if re.search(pat, t)]
+        hits += [(name, "loaded id") for name, t in texts.items() if any(i in t for i in ids)]
+        assert not hits, f"id-like strings found in: {sorted(set(n for n, _ in hits))}"
+        summ = json.loads(texts["summary.json"])
+        Path(HERE.parent / "baseline" / "e2e_transfer_stdout.txt").write_text(r2.stdout)
+        Path(HERE.parent / "baseline" / "e2e_summary.md").write_text(texts["summary.md"])
+    return f"refused without prereg; ran after; primary={summ['primary_label']}; no id in stdout or {len(texts) - 1} result files"
+
+
+def test_real_ad_margin_wiring():
+    gt, W, L, ad, pdp = data()
+    raw = [{"patient_id": p["patient_id"], "times": p["times"], "values": -p["values"] * pl.Z_CAP} for p in ad]
+    buf = StringIO()
+    with redirect_stdout(buf):
+        res = pl.real_ad_pipeline(raw, None, L, "synthetic stand-in AD")
+    g = res["margin_gate"]
+    assert g is not None and g["required_margin"] == pl.PD_MARGIN_FRAC and isinstance(g["passed"], bool)
+    assert "PERSISTENCE MARGIN GATE" in buf.getvalue()
+    assert abs(g["model_huber"] - res["fkpp_after"][0]) < 1e-15
+    return f"report-only gate wired: FKPP t>0 improvement {100 * g['relative_improvement']:+.2f}% -> passed={g['passed']}"
+
+
+def test_default_run_identical():
+    if not (BASELINE / "synthetic_baseline.txt").exists():
+        return "SKIPPED: synthetic_baseline.txt not found, default run not compared"
+    env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE", PYTHONHASHSEED="0")
+    r = subprocess.run([sys.executable, "-u", "pipeline.py"], cwd=HERE, capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    old = (BASELINE / "synthetic_baseline.txt").read_text().splitlines()
+    new = (r.stdout + r.stderr).splitlines()
+    diff = [(i, a, b) for i, (a, b) in enumerate(zip(old, new)) if a != b]
+    assert len(old) == len(new) and not diff, f"{len(diff)} differing lines, first: {diff[:3]}; lengths {len(old)} vs {len(new)}"
+    return f"default synthetic run byte-identical to baseline ({len(old)} lines)"
+
+
+TESTS = [test_classify, test_gate, test_r_change, test_self_tests, test_c_recovery, test_c_identity,
+         test_null_worse, test_transfer_end_to_end_ids, test_real_ad_margin_wiring, test_default_run_identical]
+
+if __name__ == "__main__":
+    pick = sys.argv[1:]
+    failed = 0
+    for t in TESTS:
+        if pick and t.__name__ not in pick:
+            continue
+        t0 = time.time()
+        try:
+            msg = t()
+            print(f"{'SKIPPED' if msg.startswith('SKIPPED') else 'PASS'} {t.__name__} ({time.time() - t0:.0f}s): {msg}", flush=True)
+        except AssertionError as e:
+            failed += 1
+            print(f"FAIL {t.__name__} ({time.time() - t0:.0f}s): {e}", flush=True)
+    sys.exit(1 if failed else 0)

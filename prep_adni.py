@@ -191,6 +191,7 @@ FSVER_KEEP = "7.2.0"
 # instead of throwing away 4480 rows. It enters compute_wscores_adjusted as a third
 # covariate, coded 3T = 1, 1.5T = 0.
 FIELD_STRENGTH_COL = "FIELD_STRENGTH"
+ADNI_ICV_COLUMN = None
 FIELD_STRENGTH_CODES = {"1.5T": 0.0, "3T": 1.0}
 
 # Same-visit duplicate resolution. 584 (subject, date) pairs carry more than one
@@ -552,7 +553,7 @@ def report_window_counts(df, window_days, ad_mask, ad_direct_mask, ad_forward_ma
             print(f"           not a direct in-window match — treat this count with caution.")
 
 
-def compute_wscores_adjusted(df, col_map, control_mask):
+def compute_wscores_adjusted(df, col_map, control_mask, icv=False):
     """Convert every raw measurement to an AGE-, SEX- AND FIELD-STRENGTH-ADJUSTED w-score.
 
     THIS FUNCTION IS COVARIATE-ADJUSTED. prep_oasis.compute_wscores is NOT -- it
@@ -597,6 +598,11 @@ def compute_wscores_adjusted(df, col_map, control_mask):
     X = np.column_stack([np.ones_like(age), age, sex, field])
     n_terms = X.shape[1]
     covariates_ok = np.isfinite(age) & np.isfinite(sex) & np.isfinite(field)
+    if icv:
+        head = pd.to_numeric(df["_icv"], errors="coerce").values.astype(np.float64)
+        X = np.column_stack([X, head])
+        n_terms = X.shape[1]
+        covariates_ok = covariates_ok & np.isfinite(head)
 
     ctrl_arr = control_mask.values.astype(bool)
     n_warn = 0
@@ -1082,7 +1088,7 @@ def report_funnel(df, ad_mask, ad_direct_mask, ad_forward_mask, out_df):
           f"{n_final_2plus / max(OASIS_AD_MULTIVISIT, 1):.1f}x")
 
 
-def main(build_stage_matched=False):
+def main(build_stage_matched=False, icv=False):
     """Run the conversion: raw ADNI files in, one model-ready CSV out.
 
     Every stage that can go wrong prints [STOP] and returns early rather than
@@ -1119,6 +1125,9 @@ def main(build_stage_matched=False):
     # ---------------------------------------------------------------- load
     print(f"\nLoading ADNI inputs ...")
     fsx_all = pd.read_csv(FSX_CSV, low_memory=False)
+    if icv and (ADNI_ICV_COLUMN is None or ADNI_ICV_COLUMN not in fsx_all.columns):
+        print("[STOP] --icv needs ADNI_ICV_COLUMN set to a column of the imaging table.")
+        return
     demo = pd.read_csv(DEMO_CSV, low_memory=False)
     datadic = pd.read_csv(DATADIC_CSV, low_memory=False)
     print(f"  UCSFFSX7:        {fsx_all.shape}")
@@ -1246,6 +1255,8 @@ def main(build_stage_matched=False):
 
     cov = build_subject_covariates(demo)
     fsx = attach_covariates(fsx, cov)
+    if icv:
+        fsx["_icv"] = pd.to_numeric(fsx[ADNI_ICV_COLUMN], errors="coerce")
     n_age = int(fsx["_age_at_scan"].notna().sum())
     n_sex = int(fsx["_sex01"].notna().sum())
     n_field = int(fsx["_field3t"].notna().sum())
@@ -1287,7 +1298,7 @@ def main(build_stage_matched=False):
     # ---------------------------------------------------------------- step 4
     print(f"\n[STEP 4] Age/sex-adjusted w-scores "
           f"(fit on {int(control_mask.sum())} control scans)")
-    wscores = compute_wscores_adjusted(fsx, col_map, control_mask)
+    wscores = compute_wscores_adjusted(fsx, col_map, control_mask, icv=icv)
 
     n_nan = int(wscores.isnull().sum().sum())
     if n_nan:
@@ -1401,4 +1412,8 @@ if __name__ == "__main__":
         help=f"additionally write {OUT_CSV_EARLY.name} (MCI + AD within "
              f"STAGE_WINDOW_YEARS={STAGE_WINDOW_YEARS}yr of first diagnosis). "
              f"Off by default; {OUT_CSV.name} is unaffected either way.")
-    main(build_stage_matched=parser.parse_args().stage_matched)
+    parser.add_argument(
+        "--icv", action="store_true",
+        help="add a head-size covariate (ADNI_ICV_COLUMN) to the w-score adjustment. Off by default.")
+    args = parser.parse_args()
+    main(build_stage_matched=args.stage_matched, icv=args.icv)

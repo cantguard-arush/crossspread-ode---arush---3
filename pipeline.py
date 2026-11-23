@@ -115,6 +115,27 @@ def load_atrophy(path, disease_prefix, region_order):
     return df, patients
 
 
+def filter_pd_window(patients, max_years):
+    if max_years is None:
+        return patients
+    kept = []
+    scans_removed = 0
+    patients_removed = 0
+    for p in patients:
+        keep = (p["times"] - p["times"][0]) <= max_years
+        scans_removed += int((~keep).sum())
+        if int(keep.sum()) < 2:
+            patients_removed += 1
+            scans_removed += int(keep.sum())
+            continue
+        kept.append({"patient_id": p["patient_id"], "times": p["times"][keep], "values": p["values"][keep]})
+    print(f"  [PD WINDOW] scans within {max_years} years of each patient's first retained scan: "
+          f"removed {scans_removed} scans and {patients_removed} patients (fewer than 2 scans left), "
+          f"{len(kept)} patients remain")
+    assert kept, "no PD patients left after the scan window"
+    return kept
+
+
 def group_by_time_signature(patients):
     """Bundle patients with identical scan times into batched solver groups.
 
@@ -1699,8 +1720,11 @@ if __name__ == "__main__":
     parser.add_argument("--n-null", type=int, default=20)
     parser.add_argument("--n-refit", type=int, default=100)
     parser.add_argument("--write-prereg", action="store_true")
+    parser.add_argument("--pd-max-years", type=float, default=None)
     parser.add_argument("--results-dir", default=None)
     args = parser.parse_args()
+    if args.pd_max_years is not None and (args.mode != "transfer" or args.pd_max_years < 0):
+        parser.error("--pd-max-years needs --mode transfer and a value of 0 or more")
     if args.mode == "transfer":
         if args.ad_source is None or args.pd_source is None:
             parser.error("--mode transfer requires --ad-source and --pd-source (no defaults)")

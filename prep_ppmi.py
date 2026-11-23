@@ -86,6 +86,7 @@ PPMI_COLUMNS = {
     "updrs_nhy": "REPLACE_NHY_COL",
     "cohort_col": "REPLACE_COHORT_COL",                  # Participant_Status file, once downloaded
     "hc_cohort_value": "REPLACE_HC_VALUE",               # whatever value means "healthy control"
+    "icv": "REPLACE_ICV_COL",                            # optional head-size column, used only with --icv
 }
 # ============================================================
 # END OF THE EDITABLE BLOCK. Nothing below this line contains a PPMI column name;
@@ -932,7 +933,7 @@ def attach_covariates(scans, age_frame, sex_frame):
 
 
 # Compute covariate-adjusted w-scores relative to healthy controls for PPMI.
-def compute_wscores_adjusted_ppmi(df, col_map, control_mask):
+def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
     """Convert every raw measurement to a BASELINE-AGE- AND SEX-ADJUSTED w-score.
 
     THIS IS THE PPMI VARIANT. Three sibling functions now exist and they produce
@@ -984,6 +985,11 @@ def compute_wscores_adjusted_ppmi(df, col_map, control_mask):
     X = np.column_stack([np.ones_like(age), age, sex])
     n_terms = X.shape[1]
     covariates_ok = np.isfinite(age) & np.isfinite(sex)
+    if icv:
+        head = pd.to_numeric(df["_icv"], errors="coerce").values.astype(np.float64)
+        X = np.column_stack([X, head])
+        n_terms = X.shape[1]
+        covariates_ok = covariates_ok & np.isfinite(head)
 
     ctrl_arr = np.asarray(control_mask, dtype=bool)
     n_warn = 0
@@ -1451,7 +1457,7 @@ def save_output(out_df, out_dir):
 
 
 # Run the full PPMI preprocessing pipeline and write the PD-ready CSV.
-def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=False):
+def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=False, icv=False):
     """Run the conversion: raw PPMI files in, one model-ready PD cohort CSV out.
 
     Returns 0 on success and 1 on any [STOP]. Every stage that can go wrong stops and
@@ -1493,7 +1499,7 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
 
     # --- Refuse to run on placeholders that are pretending to be column names ---
     if not allow_placeholders:
-        unfilled = check_placeholders(list(PPMI_COLUMNS.keys()))
+        unfilled = check_placeholders([k for k in PPMI_COLUMNS.keys() if icv or k != "icv"])
         if unfilled:
             print(f"[STOP] PPMI_COLUMNS still holds placeholders for: {unfilled}")
             print(f"       Fill that block in with the real column names and re-run.")
@@ -1521,6 +1527,16 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
         if PPMI_COLUMNS[key] not in fs.columns:
             print(f"  [STOP] PPMI_COLUMNS['{key}'] is not a column of the imaging table.")
             return 1
+
+    if icv:
+        c_icv = PPMI_COLUMNS["icv"]
+        if str(c_icv).startswith(PLACEHOLDER_PREFIX):
+            print(f"  [STOP] --icv needs PPMI_COLUMNS['icv'] filled in with the head-size column name.")
+            return 1
+        if c_icv not in fs.columns:
+            print(f"  [STOP] PPMI_COLUMNS['icv'] is not a column of the imaging table.")
+            return 1
+        fs["_icv"] = pd.to_numeric(fs[c_icv], errors="coerce")
 
     col_map, missing, unrecognised, ignored, n_non_region = build_column_map(fs.columns)
     print(f"  Mapped: {len(col_map)} / 82 regions")
@@ -1716,7 +1732,7 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     # ---------------------------------------------------------------- w-scores
     print(f"\n[STEP 7] Baseline-age- and sex-adjusted w-scores "
           f"(fit on {int(control_mask.sum())} control scans)")
-    wscores = compute_wscores_adjusted_ppmi(fs, col_map, control_mask)
+    wscores = compute_wscores_adjusted_ppmi(fs, col_map, control_mask, icv=icv)
     n_nan = int(wscores.isnull().sum().sum())
     if n_nan:
         print(f"  {n_nan} NaN w-score cells (missing measurements or covariates) — "
@@ -1818,6 +1834,47 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
 
 
 # Run an end-to-end synthetic validation of the whole PPMI pipeline.
+def check_age_precision(input_dir=None):
+    input_dir = input_dir or PPMI_INPUT_DIR
+    if not input_dir or not Path(input_dir).is_dir():
+        print("[STOP] No usable input directory. Pass --input-dir.")
+        return 1
+    unfilled = check_placeholders(["patno", "event_id", "age_at_visit"])
+    if unfilled:
+        print(f"[STOP] PPMI_COLUMNS still holds placeholders for: {unfilled}")
+        return 1
+    c_patno, c_event, c_age = (PPMI_COLUMNS[k] for k in ("patno", "event_id", "age_at_visit"))
+    paths = sorted(p for p in Path(input_dir).glob("*.csv") if p.is_file())
+    headers = {p: read_header(p) for p in paths}
+    frame = collect_from_all(headers, ["patno", "event_id", "age_at_visit"])
+    if frame.empty:
+        print("[STOP] No table carries patno, event_id and age_at_visit together.")
+        return 1
+    frame[c_age] = pd.to_numeric(frame[c_age], errors="coerce")
+    ages = frame[c_age].dropna()
+    print("[AGE PRECISION] group-level numbers only")
+    print(f"  age_at_visit values: {len(ages)} (missing or non-numeric: {int(frame[c_age].isna().sum())})")
+    if not len(ages):
+        return 1
+    frac = (ages - np.round(ages)).abs() > 1e-9
+    print(f"  share with a fractional part: {100.0 * float(frac.mean()):.1f}%")
+    places = ages.map(lambda v: len(np.format_float_positional(float(v), trim="-").partition(".")[2]))
+    dist = places.value_counts().sort_index()
+    print(f"  distinct decimal places: {len(dist)}")
+    for n_places, n in dist.items():
+        print(f"    {int(n_places)} decimal places: {100.0 * n / len(places):.1f}% of values")
+    per_visit = frame.dropna(subset=[c_patno, c_event, c_age]).groupby([c_patno, c_event])[c_age].median().reset_index()
+    gaps = per_visit.sort_values([c_patno, c_age]).groupby(c_patno)[c_age].diff().dropna()
+    if not len(gaps):
+        print("  no subject has two visits with an age, so no gaps")
+        return 0
+    q1, med, q3 = (float(v) for v in np.percentile(gaps, [25, 50, 75]))
+    print(f"  gaps between consecutive visits, years (n={len(gaps)}): median {med:.3f}, "
+          f"quartiles {q1:.3f} to {q3:.3f}")
+    print(f"  gaps of zero or less: {int((gaps <= 0).sum())}")
+    return 0
+
+
 def self_test():
     """Generate a synthetic cohort, run the whole pipeline on it, check the output.
 
@@ -1864,9 +1921,15 @@ if __name__ == "__main__":
                         help="optional ground_truth_params.json to cross-check the region order")
     parser.add_argument("--self-test", action="store_true",
                         help="generate synthetic data and run end to end; reads no real file")
+    parser.add_argument("--icv", action="store_true",
+                        help="add a head-size covariate (PPMI_COLUMNS['icv']) to the w-score adjustment. Off by default.")
+    parser.add_argument("--check-age-precision", action="store_true",
+                        help="print group-level age_at_visit precision and visit-gap statistics, then exit")
     args = parser.parse_args()
 
     if args.self_test:
         sys.exit(self_test())
+    if args.check_age_precision:
+        sys.exit(check_age_precision(args.input_dir))
     sys.exit(main(input_dir=args.input_dir, out_dir=args.out_dir,
-                  ground_truth=args.ground_truth))
+                  ground_truth=args.ground_truth, icv=args.icv))

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.csv
+*.json
+*.npy
+*.npz
+*.pt
+*.log
+data/
+config/
+baseline/
+results/
+PPMI DATA/
+ADNI DATA/
+SYNTHETIC DATA/
+.claude/
