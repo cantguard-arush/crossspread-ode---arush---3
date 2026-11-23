@@ -31,6 +31,7 @@ LAM_GRID = [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0]
 SWAPS_PER_EDGE = 10
 PRIMARY = "clock_only"
 PPMI_PD_NAME = "Pd_atrophy_PPMI.csv"
+MANIFEST_FILES = {"adni": "Ad_atrophy_ADNI.csv", "adni-early": "Ad_atrophy_ADNI_early.csv", "ppmi": PPMI_PD_NAME}
 STATS = ("hm", "hp", "n", "nr", "sp", "so", "spp", "soo", "spo")
 COMPARISONS = [
     "clock_only vs persistence on PD test (primary)",
@@ -350,6 +351,17 @@ def git_info():
     return head or "unknown", dirty
 
 
+def manifest_record(source):
+    name = MANIFEST_FILES.get(source)
+    if name is None:
+        return None
+    path = pl.REAL_DIR / (name + ".manifest.json")
+    if not path.exists():
+        return {"missing": True}
+    m = json.loads(path.read_text())
+    return {"options": m["options"], "output_sha256": m["output_sha256"], "inputs": m["inputs"]}
+
+
 def prereg_spec(args):
     spec = {
         "margin_frac": pl.PD_MARGIN_FRAC,
@@ -376,8 +388,8 @@ def prereg_spec(args):
         "patient_clock_baseline": "forecast restarted from the last observed scan, compared with that scan carried forward",
         "min_cell": MIN_CELL,
     }
-    if getattr(args, "pd_max_years", None) is not None:
-        spec["pd_max_years"] = args.pd_max_years
+    spec["pd_max_years"] = getattr(args, "pd_max_years", None)
+    spec["prep_manifests"] = None if args.ad_source == "synthetic" else {"ad": manifest_record(args.ad_source), "pd": manifest_record(args.pd_source)}
     return spec
 
 
@@ -385,6 +397,13 @@ def write_prereg(spec, path):
     if pl.PD_MARGIN_FRAC is None:
         print("[PREREG] STOP: PD_MARGIN_FRAC is None")
         return 1
+    for who, rec in (spec.get("prep_manifests") or {}).items():
+        if rec is not None and rec.get("missing"):
+            print(f"[PREREG] STOP: no prep manifest for the {who} cohort. Re-run its prep script so it writes one.")
+            return 1
+        if rec is not None and rec["options"].get("icv"):
+            print(f"[PREREG] STOP: the {who} cohort was built with --icv, which is not part of the registered design.")
+            return 1
     if path.exists():
         old = json.loads(path.read_text())
         if {key: old.get(key) for key in spec} == json.loads(json.dumps(spec)):

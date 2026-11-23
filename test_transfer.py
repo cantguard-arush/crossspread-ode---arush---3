@@ -136,6 +136,45 @@ def test_patient_clock_restart():
     return f"persistence = last scan carried forward (by hand); planted per-patient speeds beat it {100 * clocked['improvement']:.1f}% vs {100 * fixed['improvement']:.1f}% with one shared speed"
 
 
+def test_prep_manifests():
+    import hashlib
+    from argparse import Namespace
+    import pandas as pd
+    import prep_oasis
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src = tmp / "in.csv"
+        src.write_text("a,b\n1,2\n")
+        out = tmp / "Ad_atrophy_ADNI.csv"
+        pd.DataFrame({"patient_id": ["x", "x", "y"], "time_years": [0.0, 1.0, 0.0]}).to_csv(out, index=False)
+        mp = prep_oasis.write_manifest(out, "prep_adni.py", {"covariates": ["age_at_scan", "sex"], "icv": False}, [src])
+        m = json.loads(mp.read_text())
+        assert m["output_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest() and m["inputs"] == {"in.csv": hashlib.sha256(src.read_bytes()).hexdigest()}
+        assert (m["output_rows"], m["output_patients"]) == (3, 2) and m["options"]["icv"] is False
+        for name, covs, icv in ((tf.PPMI_PD_NAME, ["age_at_scan", "sex"], False),):
+            p = tmp / name
+            pd.DataFrame({"patient_id": ["z"], "time_years": [0.0]}).to_csv(p, index=False)
+            prep_oasis.write_manifest(p, "prep_ppmi.py", {"covariates": covs, "icv": icv}, [src])
+        args = Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1)
+        old_dir = pl.REAL_DIR
+        pl.REAL_DIR = tmp
+        try:
+            reg = tmp / "prereg.json"
+            spec = tf.prereg_spec(args)
+            assert spec["prep_manifests"]["ad"]["options"]["covariates"] == ["age_at_scan", "sex"] and spec["pd_max_years"] is None
+            assert quiet(tf.write_prereg, spec, reg) == 0 and quiet(tf.gate, spec, reg)
+            (tmp / (tf.PPMI_PD_NAME + ".manifest.json")).unlink()
+            missing = tf.prereg_spec(args)
+            assert quiet(tf.write_prereg, missing, tmp / "other.json") == 1 and not quiet(tf.gate, missing, reg), "missing manifest accepted"
+            prep_oasis.write_manifest(tmp / tf.PPMI_PD_NAME, "prep_ppmi.py", {"covariates": ["age_at_visit_baseline", "sex"], "icv": False}, [src])
+            assert not quiet(tf.gate, tf.prereg_spec(args), reg), "gate passed after the PD covariate convention changed"
+            prep_oasis.write_manifest(tmp / tf.PPMI_PD_NAME, "prep_ppmi.py", {"covariates": ["age_at_scan", "sex", "icv"], "icv": True}, [src])
+            assert quiet(tf.write_prereg, tf.prereg_spec(args), tmp / "icv.json") == 1, "an --icv build was registrable"
+        finally:
+            pl.REAL_DIR = old_dir
+    return "manifest hashes match the files; rule file records covariates and icv; refuses missing manifest, changed convention and --icv"
+
+
 def test_classify():
     m = pl.PD_MARGIN_FRAC
     cases = [((m, 0.001), "transfer"), ((0.05, 0.01), "transfer"), ((m - 1e-9, 0.001), "partial"), ((0.01, 0.0), "none"),
@@ -157,13 +196,14 @@ def test_gate():
         assert reg["margin_frac"] == 0.02 and reg["primary_condition"] == "clock_only"
         assert reg["ad_indomain_reference"] == {"value": 0.035, "note": "reference only, not a threshold"}
         assert "clinical" not in reg and reg["split_fractions"] == {"ad": [0.7, 0.15], "pd": [0.7, 0.15]}
-        for key, val in (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot"), ("split_fractions", {"ad": [0.7, 0.15], "pd": [0.4, 0.2]})):
+        for key, val in (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot"), ("split_fractions", {"ad": [0.7, 0.15], "pd": [0.4, 0.2]}), ("pd_max_years", 3.0)):
             bad = dict(reg, **{key: val})
             p.write_text(json.dumps(bad))
             assert not quiet(tf.gate, spec, p), f"gate passed with changed {key}"
         before = p.read_text()
         assert quiet(tf.write_prereg, spec, p) == 1 and p.read_text() == before, "prereg.json overwritten"
-    return "refuses missing, refuses 5 single-field changes, never overwrites, accepts match"
+    assert reg["pd_max_years"] is None and reg["prep_manifests"] is None, "synthetic spec should record no max years and no manifests"
+    return "refuses missing, refuses 6 single-field changes, never overwrites, accepts match"
 
 
 def test_r_change():
@@ -265,7 +305,7 @@ def test_default_run_identical():
     return f"default synthetic run byte-identical to baseline ({len(old)} lines)"
 
 
-TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_patient_clock_restart, test_self_tests, test_c_recovery, test_c_identity,
+TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":

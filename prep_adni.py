@@ -71,6 +71,7 @@ from prep_oasis import (
     Z_CAP,
     atrophy_score_normalize,
     report_atrophy_score_transform,
+    write_manifest,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -1394,6 +1395,9 @@ def main(build_stage_matched=False, icv=False):
           f"{list(out_df.columns[2:]) == REGION_ORDER}")
     print(f"  OASIS-3's Ad_atrophy_real.csv is untouched — these cohorts are NOT")
     print(f"  harmonised and must not be concatenated.")
+    manifest_inputs = [p for p in (FSX_CSV, DEMO_CSV, DATADIC_CSV) if Path(p).exists()]
+    covariates = ["age_at_scan", "sex", "field_strength"] + (["icv"] if icv else [])
+    print(f"  [MANIFEST] {write_manifest(OUT_CSV, 'prep_adni.py', {'covariates': covariates, 'icv': icv, 'stage_matched': False}, manifest_inputs)}")
 
     # ---------------------------------------------------------------- stage-matched
     # Runs after the main output is safely written, so a failure here can never
@@ -1403,7 +1407,9 @@ def main(build_stage_matched=False, icv=False):
         print("STAGE-MATCHED COHORT (opt-in) — PPMI-comparable disease stage")
         print("=" * 66)
         report_stage_distribution(fsx, demo, ad_mask)
-        build_stage_matched_cohort(fsx, demo, wscores, ad_mask, STAGE_WINDOW_YEARS)
+        early_df = build_stage_matched_cohort(fsx, demo, wscores, ad_mask, STAGE_WINDOW_YEARS)
+        if early_df is not None:
+            print(f"  [MANIFEST] {write_manifest(OUT_CSV_EARLY, 'prep_adni.py', {'covariates': covariates, 'icv': icv, 'stage_matched': True}, manifest_inputs + [AMY_CSV])}")
 
 
 if __name__ == "__main__":

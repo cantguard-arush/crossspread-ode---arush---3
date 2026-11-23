@@ -25,15 +25,43 @@ data/raw_oasis/OASIS3_UDSd1_diagnoses.csv and config/ground_truth_params.json.
 Runs entirely locally; no patient row is transmitted anywhere.
 """
 
+import hashlib
 import json
 import numpy as np
 import pandas as pd
+from datetime import datetime, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = BASE_DIR / "config"
 RAW_OASIS_DIR = BASE_DIR / "data" / "raw_oasis"
 REAL_DATA_DIR = BASE_DIR / "data" / "real"
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_manifest(out_csv, script, options, input_paths):
+    out_csv = Path(out_csv)
+    frame = pd.read_csv(out_csv, usecols=["patient_id"])
+    manifest = {
+        "script": script,
+        "written_utc": datetime.now(timezone.utc).isoformat(),
+        "options": options,
+        "output_file": out_csv.name,
+        "output_sha256": file_sha256(out_csv),
+        "output_rows": int(len(frame)),
+        "output_patients": int(frame["patient_id"].nunique()),
+        "inputs": {Path(p).name: file_sha256(p) for p in sorted(set(map(str, input_paths)))},
+    }
+    path = out_csv.with_name(out_csv.name + ".manifest.json")
+    path.write_text(json.dumps(manifest, indent=1))
+    return path
 
 SUBJECT_COL = "Subject"          # e.g. "OAS30001"
 SESSION_COL = "MR_session"       # e.g. "OAS30001_MR_d0757", "_d0757" = days since entry

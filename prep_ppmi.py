@@ -66,6 +66,7 @@ from prep_oasis import (
     atrophy_score_normalize,
     id_format_sample,
     report_atrophy_score_transform,
+    write_manifest,
 )
 
 # ============================================================
@@ -1866,6 +1867,8 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     print(f"  atrophy_score_normalize on load, exactly once.")
     print(f"  OASIS-3's and ADNI's outputs are untouched — these cohorts are NOT")
     print(f"  harmonised and must not be concatenated.")
+    covariates = ["age_at_scan", "sex"] + (["icv"] if icv else [])
+    print(f"  [MANIFEST] {write_manifest(path, 'prep_ppmi.py', {'covariates': covariates, 'icv': icv, 'export_controls': export_controls}, roles.values())}")
     return 0
 
 
