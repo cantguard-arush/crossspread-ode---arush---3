@@ -15,7 +15,7 @@ Offline benchmark on retrospective data. Nothing here is a diagnostic or a predi
 
 - The success rule compares a frozen AD spreading shape plus one PD speed against persistence. A synthetic disease that follows a different rule (k 0.50, a 1.00 against AD k 0.80, a 0.70) also returns "transfer" under this rule. The rule does not show the two diseases share a rule. The refit-ceiling gap and the a/k comparison are the readouts that separate them.
 - The bootstrap confidence interval resamples PD test patients only, with k, a and c held fixed. It is conditional on the fits and on one seed-42 split.
-- The per-patient speed arm currently compares against persistence from the first scan although it has seen the second, so it is not a fair comparison yet.
+- The per-patient speed arm restarts its forecast from the second scan and is compared with that scan carried forward. The primary arm still starts from the first scan.
 
 ## Data
 

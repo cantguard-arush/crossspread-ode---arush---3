@@ -36,7 +36,8 @@ COMPARISONS = [
     "clock_only vs persistence on PD test (primary)",
     "zero_shot vs persistence on PD test",
     "zero_shot vs persistence on all PD",
-    "patient_clock vs persistence on PD test forecast subset",
+    "patient_clock (restarted from the last observed scan) vs that scan carried forward, PD test forecast subset",
+    "clock_only on the same restarted forecast subset vs that scan carried forward",
     "pd_refit vs persistence on PD test (upper bound)",
     "real connectome vs degree/strength-preserving shuffled nulls, each with its own AD k,a refit",
     "a/k ratio AD vs PD (train splits, bootstrap refits)",
@@ -198,6 +199,10 @@ def evaluate(pts, lnp, k, a, c=None, skip=1):
             rows["soo"].append((do * do).sum(1).numpy())
             rows["spo"].append((dp * do).sum(1).numpy())
     return {key: np.concatenate(val) if val else np.zeros(0) for key, val in rows.items()}
+
+
+def restart(pts, m):
+    return [{"times": p["times"][m - 1:], "values": p["values"][m - 1:]} for p in pts]
 
 
 def per_patient(rows, n_pat, mask=None):
@@ -368,6 +373,7 @@ def prereg_spec(args):
         "c_bounds": [C_MIN, C_MAX],
         "lam_grid": LAM_GRID,
         "forecast_scans": FORECAST_SCANS,
+        "patient_clock_baseline": "forecast restarted from the last observed scan, compared with that scan carried forward",
         "min_cell": MIN_CELL,
     }
     if getattr(args, "pd_max_years", None) is not None:
@@ -492,9 +498,10 @@ def run(args):
     val_f = [pdp[i] for i in pd_va if len(pdp[i]["times"]) > m]
     lam_scores, lam = {}, None
     if len(val_f) >= MIN_CELL:
+        rest_v = restart(val_f, m)
         for v in LAM_GRID:
             cs = fit_patient_clock(val_f, L, adf["k"], adf["a"], clk["c"], v, m)
-            pp = per_patient(evaluate(val_f, L, adf["k"], adf["a"], cs, skip=m), len(val_f))
+            pp = per_patient(evaluate(rest_v, L, adf["k"], adf["a"], cs), len(val_f))
             lam_scores[str(v)] = float(pp["hm"].sum() / pp["n"].sum())
         lam = min(LAM_GRID, key=lambda v: lam_scores[str(v)])
         print(f"  per-patient clock ridge lam chosen on PD val ({len(val_f)} patients): {lam}")
@@ -516,8 +523,9 @@ def run(args):
     test_f = [p for p in test if len(p["times"]) > m]
     if lam is not None and len(test_f) >= MIN_CELL:
         cs = fit_patient_clock(test_f, L, *ka, clk["c"], lam, m)
-        cond["patient_clock_forecast"] = summarize(per_patient(evaluate(test_f, L, *ka, cs, skip=m), len(test_f)))
-        cond["clock_only_forecast_subset"] = summarize(per_patient(evaluate(test_f, L, *ka, clk["c"], skip=m), len(test_f)))
+        rest_t = restart(test_f, m)
+        cond["patient_clock_forecast"] = summarize(per_patient(evaluate(rest_t, L, *ka, cs), len(test_f)))
+        cond["clock_only_forecast_subset"] = summarize(per_patient(evaluate(rest_t, L, *ka, clk["c"]), len(test_f)))
     ad_test = [ad[i] for i in ad_te]
     cond["ad_indomain"] = summarize(per_patient(evaluate(ad_test, L, *ka), len(ad_test)))
     base = cond["clock_only"]

@@ -110,6 +110,32 @@ def test_null_worse():
     return f"real {100 * real['improvement']:+.2f}% > nulls {[round(100 * v, 2) for v in nulls]} (each null refit AD k,a; strength corr last {sc:.3f})"
 
 
+def huber_np(d, delta=0.03):
+    d = np.abs(d)
+    return np.where(d <= delta, 0.5 * d * d, delta * (d - 0.5 * delta))
+
+
+def test_patient_clock_restart():
+    gt, W, L, ad, pdp = data()
+    k, a = gt["AD"]["k"], gt["AD"]["a"]
+    m = tf.FORECAST_SCANS
+    rng = np.random.RandomState(4)
+    cs = np.exp(rng.normal(np.log(1.5), 0.4, 40))
+    pts = simulate(L, gt, k, a, cs, [0.0, 1.0, 2.0, 3.0], 0.0, 6)
+    rest = tf.restart(pts, m)
+    assert all(len(r["times"]) == len(p["times"]) - m + 1 for r, p in zip(rest, pts)), "restart kept the wrong scans"
+    assert all((r["values"][0] == p["values"][m - 1]).all() for r, p in zip(rest, pts)), "restart does not begin at the last observed scan"
+    zero = tf.per_patient(tf.evaluate(rest, L, k, a, np.ones(40)), 40)
+    by_hand = sum(huber_np(p["values"][m - 1] - p["values"][j]).sum() for p in pts for j in range(m, len(p["times"])))
+    assert abs(zero["hp"].sum() - by_hand) <= 1e-9 * max(1.0, by_hand), "persistence is not the last observed scan carried forward"
+    assert int(zero["nr"].sum()) == 40 * (len(pts[0]["times"]) - m), "wrong number of scored scans"
+    est = quiet(tf.fit_patient_clock, pts, L, k, a, 1.5, 0.0, m, n_epochs=300)
+    clocked = tf.summarize(tf.per_patient(tf.evaluate(rest, L, k, a, est), 40))
+    fixed = tf.summarize(tf.per_patient(tf.evaluate(rest, L, k, a, np.ones(40) * 1.5), 40))
+    assert clocked["improvement"] > 0.5 and clocked["improvement"] > fixed["improvement"], f"{clocked['improvement']:.3f} vs {fixed['improvement']:.3f}"
+    return f"persistence = last scan carried forward (by hand); planted per-patient speeds beat it {100 * clocked['improvement']:.1f}% vs {100 * fixed['improvement']:.1f}% with one shared speed"
+
+
 def test_classify():
     m = pl.PD_MARGIN_FRAC
     cases = [((m, 0.001), "transfer"), ((0.05, 0.01), "transfer"), ((m - 1e-9, 0.001), "partial"), ((0.01, 0.0), "none"),
@@ -239,7 +265,7 @@ def test_default_run_identical():
     return f"default synthetic run byte-identical to baseline ({len(old)} lines)"
 
 
-TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_self_tests, test_c_recovery, test_c_identity,
+TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_patient_clock_restart, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":
