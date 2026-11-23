@@ -1813,6 +1813,8 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     if n_neg < 0.5 * vals.size:
         print(f"  [WARNING] Fewer than half are negative — unexpected for a patient "
               f"cohort.")
+    print(f"  The two zero-share lines below describe ALL PD patients in the output file, before")
+    print(f"  any split. They are an input description; no model outcome is computed from them.")
     n_zero = int((vals >= 0).sum())
     print(f"  Region-timepoints at burden x = 0 (w-score >= 0, no atrophy): "
           f"{n_zero} / {vals.size} ({100.0 * n_zero / vals.size:.1f}%)")
@@ -1845,6 +1847,10 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     print(f"\n[SAVED] {path}")
     print(f"  {out_df.shape[0]} rows x {out_df.shape[1]} columns")
     if export_controls:
+        if HC_CSV_NAME in PROTECTED_OUTPUT_NAMES or HC_CSV_NAME == OUT_CSV_NAME:
+            print(f"  [STOP] Refusing to write the control export to '{HC_CSV_NAME}' — that is another "
+                  f"output's filename.")
+            return 1
         hc_df = pd.DataFrame()
         hc_df["patient_id"] = ("PPMI" + fs.loc[control_mask, c_patno].astype(str)).values
         hc_df["time_years"] = fs.loc[control_mask, "time_years"].values
@@ -1977,6 +1983,16 @@ def self_test():
         assert (hc["patient_id"].value_counts() >= 2).all(), "control export holds a single-scan subject"
         assert not set(hc["patient_id"]) & set(out["patient_id"]), "a subject is in both the PD and control exports"
         check_aging_removed()
+        import contextlib
+        import io
+        PROTECTED_OUTPUT_NAMES.add(HC_CSV_NAME)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                blocked = main(input_dir=data_dir, out_dir=Path(tmp) / "blocked", allow_placeholders=True, export_controls=True)
+        finally:
+            PROTECTED_OUTPUT_NAMES.discard(HC_CSV_NAME)
+        assert blocked == 1 and not (Path(tmp) / "blocked" / HC_CSV_NAME).exists(), "control export ignored the protected-name guard"
+        assert HC_CSV_NAME not in PROTECTED_OUTPUT_NAMES and HC_CSV_NAME != OUT_CSV_NAME, "control export name collides with another output"
 
         print("\n[SELF-TEST] PASSED")
         print(f"  schema: {len(out.columns)} columns = patient_id, time_years, 82 regions")
