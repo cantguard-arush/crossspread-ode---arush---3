@@ -1735,6 +1735,10 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     print(f"\n[STEP 7] Age-at-scan- and sex-adjusted w-scores "
           f"(fit on {int(control_mask.sum())} control scans)")
     wscores = compute_wscores_adjusted_ppmi(fs, col_map, control_mask, icv=icv)
+    ctrl_rows = control_mask & wscores.notnull().all(axis=1)
+    ctrl_counts = fs.loc[ctrl_rows, c_patno].value_counts()
+    print(f"  Control subjects with 2+ scans and complete w-scores: {int((ctrl_counts >= 2).sum())} "
+          f"(of {len(ctrl_counts)} with 1+)")
     n_nan = int(wscores.isnull().sum().sum())
     if n_nan:
         print(f"  {n_nan} NaN w-score cells (missing measurements or covariates) — "
@@ -1787,6 +1791,7 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     print(f"\n[DIAGNOSTICS] after dropping incomplete rows")
     print(f"  PD patients with >=1 scan: {len(counts)}")
     print(f"  PD patients with 2+ scans: {int((counts >= 2).sum())}")
+    print(f"  PD patients with 3+ scans: {int((counts >= 3).sum())}")
     print(f"  Timepoints per patient: min={counts.min()}, max={counts.max()}, "
           f"mean={counts.mean():.1f}")
     print(f"  Time range (years): {out_df['time_years'].min():.2f} — "
@@ -1807,6 +1812,18 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     if n_neg < 0.5 * vals.size:
         print(f"  [WARNING] Fewer than half are negative — unexpected for a patient "
               f"cohort.")
+    n_zero = int((vals >= 0).sum())
+    print(f"  Region-timepoints at burden x = 0 (w-score >= 0, no atrophy): "
+          f"{n_zero} / {vals.size} ({100.0 * n_zero / vals.size:.1f}%)")
+    pair_flags = []
+    for _, g in out_df.groupby("patient_id", sort=False):
+        xg = atrophy_score_normalize(g[REGION_ORDER].values)
+        if len(xg) > 1:
+            pair_flags.append(((xg[1:] == 0) & (xg[:-1] == 0)).ravel())
+    if pair_flags:
+        pair_flags = np.concatenate(pair_flags)
+        print(f"  Region-pairs at x = 0 in both of two consecutive scans: "
+              f"{int(pair_flags.sum())} / {pair_flags.size} ({100.0 * pair_flags.mean():.1f}%)")
 
     # ---------------------------------------------------------------- burden preview
     print(f"\n[BURDEN SCALE PREVIEW] imported Z_CAP={Z_CAP} and atrophy_score_normalize "
