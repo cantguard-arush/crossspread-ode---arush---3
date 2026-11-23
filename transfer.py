@@ -1,0 +1,594 @@
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from io import StringIO
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+from torch.nn.functional import huber_loss
+from torchdiffeq import odeint
+import pipeline as pl
+
+C_MIN = 0.05
+C_MAX = 20.0
+EPOCHS = 500
+REFIT_EPOCHS = 150
+BOOT_B = 2000
+BOOT_SEED = 42
+NULL_SEED = 42
+CI_LEVEL = 0.95
+MIN_CELL = 10
+NOISE_SIGMA = 0.02
+FORECAST_SCANS = 2
+LAM_GRID = [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
+SWAPS_PER_EDGE = 10
+PRIMARY = "clock_only"
+PPMI_PD_NAME = "Pd_atrophy_PPMI.csv"
+STATS = ("hm", "hp", "n", "nr", "sp", "so", "spp", "soo", "spo")
+COMPARISONS = [
+    "clock_only vs persistence on PD test (primary)",
+    "zero_shot vs persistence on PD test",
+    "zero_shot vs persistence on all PD",
+    "patient_clock vs persistence on PD test forecast subset",
+    "pd_refit vs persistence on PD test (upper bound)",
+    "real connectome vs degree/strength-preserving shuffled nulls, each with its own AD k,a refit",
+    "a/k ratio AD vs PD (train splits, bootstrap refits)",
+]
+RULE = {
+    "transfer": "point improvement >= margin and CI lower bound > 0",
+    "partial": "point improvement > 0 and CI lower bound > 0 but improvement < margin",
+    "none": "CI includes 0 or lies below it",
+}
+CLINICAL_SPEC = {
+    "summary": "N=2 primary, N=3 sensitivity, primary model without slope",
+    "early_scans_primary": 2,
+    "early_scans_sensitivity": 3,
+    "primary_model": "delta_clinical ~ log_c + age + sex + baseline_burden + baseline_clinical + followup_years",
+    "primary_report": "log_c coefficient and partial R2, bootstrap CIs",
+    "secondary_model": "delta_clinical ~ burden_slope + age + sex + baseline_burden + baseline_clinical + followup_years, then + log_c",
+    "secondary_report": "delta R2 of adding log_c, bootstrap CI and nested F test",
+    "bootstrap_b": 2000,
+    "cross_fit_folds": 5,
+}
+SKIPPED = {
+    "euclidean_kernel_null": "skipped: no region centroids in config",
+    "spin_test": "skipped: no region surface coordinates in config",
+}
+
+
+def rhs(lt, k, a, c):
+    def f(t, x):
+        g = -k * (x @ lt.T) + a * x * (1.0 - x)
+        return g if c is None else c * g
+    return f
+
+
+def chunks(patients, size=pl.SOLVER_CHUNK_SIZE):
+    buckets, order = {}, []
+    for pos, p in enumerate(patients):
+        key = tuple(np.round(p["times"] - p["times"][0], 8))
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append((pos, p))
+    packs, left = [], []
+    for key in order:
+        if len(buckets[key]) >= size:
+            packs.append(buckets[key])
+        else:
+            left.append((key, buckets[key]))
+    left.sort(key=lambda kv: kv[0])
+    cur = []
+    for _, members in left:
+        for m in members:
+            cur.append(m)
+            if len(cur) == size:
+                packs.append(cur)
+                cur = []
+    if cur:
+        packs.append(cur)
+    out = []
+    for members in packs:
+        shifted = [np.round(p["times"] - p["times"][0], 8) for _, p in members]
+        tu = np.unique(np.concatenate(shifted))
+        out.append({
+            "times": torch.tensor(tu, dtype=torch.float64),
+            "x0": torch.tensor(np.stack([p["values"][0] for _, p in members], axis=0), dtype=torch.float64),
+            "values": torch.tensor(np.concatenate([p["values"] for _, p in members], axis=0), dtype=torch.float64),
+            "row_ids": torch.tensor(np.concatenate([np.full(len(t), b, dtype=np.int64) for b, t in enumerate(shifted)])),
+            "col_ids": torch.tensor(np.concatenate([np.searchsorted(tu, t) for t in shifted]).astype(np.int64)),
+            "scan": torch.tensor(np.concatenate([np.arange(len(t)) for t in shifted]).astype(np.int64)),
+            "pos": torch.tensor([pos for pos, _ in members], dtype=torch.long),
+        })
+    return out
+
+
+def fit_rates(patients, lnp, idx, k=0.5, a=0.7, c=None, free=("k", "a"), lr=1e-2, n_epochs=EPOCHS):
+    assert not ("c" in free and ("k" in free or "a" in free)), "c*k and c*a are not separately identifiable: freeze k and a when c is free"
+    lt = torch.tensor(lnp, dtype=torch.float64)
+    kt = torch.tensor(k, dtype=torch.float64, requires_grad="k" in free)
+    at = torch.tensor(a, dtype=torch.float64, requires_grad="a" in free)
+    use_c = "c" in free or c is not None
+    lc = torch.tensor(float(np.log(1.0 if c is None else c)), dtype=torch.float64, requires_grad="c" in free)
+    opt = torch.optim.Adam([p for name, p in (("k", kt), ("a", at), ("c", lc)) if name in free], lr=lr)
+    groups = pl.chunks_to_tensors(pl.group_by_shifted_chunks([patients[i] for i in idx]))
+    loss = torch.tensor(float("nan"))
+    for epoch in range(n_epochs):
+        opt.zero_grad()
+        f = rhs(lt, kt, at, torch.exp(lc) if use_c else None)
+        total = torch.tensor(0.0, dtype=torch.float64)
+        n = 0
+        for g in groups:
+            pred = odeint(f, g["x0"], g["times"], method="dopri5")
+            total = total + huber_loss(pred[g["col_ids"], g["row_ids"], :], g["values"], delta=pl.HUBER_DELTA, reduction="sum")
+            n += g["values"].numel()
+        loss = total / n
+        if torch.isnan(loss) or torch.isinf(loss):
+            raise RuntimeError(f"NaN/Inf loss at epoch {epoch + 1}")
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            if "k" in free:
+                kt.clamp_(1e-3, 5.0)
+            if "a" in free:
+                at.clamp_(1e-3, 5.0)
+            if "c" in free:
+                lc.clamp_(float(np.log(C_MIN)), float(np.log(C_MAX)))
+    return {"k": kt.item(), "a": at.item(), "c": float(torch.exp(lc).item()) if use_c else None, "train_huber": loss.item()}
+
+
+def fit_patient_clock(pts, lnp, k, a, c0, lam, m, lr=1e-2, n_epochs=EPOCHS):
+    early = [{"times": p["times"][:m], "values": p["values"][:m]} for p in pts]
+    lt = torch.tensor(lnp, dtype=torch.float64)
+    kt = torch.tensor(k, dtype=torch.float64)
+    at = torch.tensor(a, dtype=torch.float64)
+    l0 = float(np.log(c0))
+    lc = torch.full((len(pts),), l0, dtype=torch.float64, requires_grad=True)
+    opt = torch.optim.Adam([lc], lr=lr)
+    groups = chunks(early)
+    for epoch in range(n_epochs):
+        opt.zero_grad()
+        total = torch.tensor(0.0, dtype=torch.float64)
+        n = 0
+        for g in groups:
+            pred = odeint(rhs(lt, kt, at, torch.exp(lc[g["pos"]])[:, None]), g["x0"], g["times"], method="dopri5")
+            total = total + huber_loss(pred[g["col_ids"], g["row_ids"], :], g["values"], delta=pl.HUBER_DELTA, reduction="sum")
+            n += g["values"].numel()
+        loss = total / n + lam * ((lc - l0) ** 2).mean()
+        if torch.isnan(loss) or torch.isinf(loss):
+            raise RuntimeError(f"NaN/Inf loss at epoch {epoch + 1}")
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            lc.clamp_(float(np.log(C_MIN)), float(np.log(C_MAX)))
+    return torch.exp(lc).detach().numpy()
+
+
+def evaluate(pts, lnp, k, a, c=None, skip=1):
+    lt = torch.tensor(lnp, dtype=torch.float64)
+    kt = torch.tensor(k, dtype=torch.float64)
+    at = torch.tensor(a, dtype=torch.float64)
+    cs = None if c is None else np.broadcast_to(np.asarray(c, dtype=np.float64), (len(pts),))
+    rows = {key: [] for key in ("pos", "gap") + STATS}
+    with torch.no_grad():
+        for g in chunks(pts):
+            cc = None if cs is None else torch.tensor(cs[g["pos"].numpy()], dtype=torch.float64)[:, None]
+            pred = odeint(rhs(lt, kt, at, cc), g["x0"], g["times"], method="dopri5")
+            keep = g["scan"] >= skip
+            pa = pred[g["col_ids"], g["row_ids"], :][keep]
+            v = g["values"][keep]
+            x0 = g["x0"][g["row_ids"]][keep]
+            dp, do = pa - x0, v - x0
+            rows["pos"].append(g["pos"][g["row_ids"][keep]].numpy())
+            rows["gap"].append(g["times"][g["col_ids"][keep]].numpy())
+            rows["hm"].append(huber_loss(pa, v, delta=pl.HUBER_DELTA, reduction="none").sum(1).numpy())
+            rows["hp"].append(huber_loss(x0, v, delta=pl.HUBER_DELTA, reduction="none").sum(1).numpy())
+            rows["n"].append(np.full(int(keep.sum()), v.shape[1], dtype=np.float64))
+            rows["nr"].append(np.ones(int(keep.sum())))
+            rows["sp"].append(dp.sum(1).numpy())
+            rows["so"].append(do.sum(1).numpy())
+            rows["spp"].append((dp * dp).sum(1).numpy())
+            rows["soo"].append((do * do).sum(1).numpy())
+            rows["spo"].append((dp * do).sum(1).numpy())
+    return {key: np.concatenate(val) if val else np.zeros(0) for key, val in rows.items()}
+
+
+def per_patient(rows, n_pat, mask=None):
+    m = np.ones(len(rows["pos"]), dtype=bool) if mask is None else mask
+    return {key: np.bincount(rows["pos"][m].astype(np.int64), weights=rows[key][m], minlength=n_pat) for key in STATS}
+
+
+def boot_idx(n):
+    return np.random.RandomState(BOOT_SEED).randint(0, n, size=(BOOT_B, n))
+
+
+def imp_r(s):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        imp = (s["hp"] - s["hm"]) / s["hp"]
+        vp = s["spp"] - s["sp"] ** 2 / s["n"]
+        vo = s["soo"] - s["so"] ** 2 / s["n"]
+        cov = s["spo"] - s["sp"] * s["so"] / s["n"]
+        r = np.where((vp > 1e-15) & (vo > 1e-15), cov / np.sqrt(np.abs(vp * vo)), np.nan)
+    return imp, r
+
+
+def classify(imp, lo, margin=None):
+    margin = pl.PD_MARGIN_FRAC if margin is None else margin
+    if lo > 0 and imp >= margin:
+        return "transfer"
+    if lo > 0 and imp > 0:
+        return "partial"
+    return "none"
+
+
+def summarize(pp):
+    has = pp["nr"] > 0
+    n_pat = int(has.sum())
+    if n_pat < MIN_CELL:
+        return {"suppressed": True, "n_patients": f"<{MIN_CELL}"}
+    pp = {key: val[has] for key, val in pp.items()}
+    tot = {key: float(val.sum()) for key, val in pp.items()}
+    imp, r = imp_r(tot)
+    bi = boot_idx(n_pat)
+    bimp, br = imp_r({key: val[bi].sum(1) for key, val in pp.items()})
+    q = [(1 - CI_LEVEL) / 2 * 100, (1 + CI_LEVEL) / 2 * 100]
+    r = float(r)
+    return {
+        "n_patients": n_pat,
+        "n_points": int(tot["nr"]),
+        "huber_model": tot["hm"] / tot["n"],
+        "huber_persistence": tot["hp"] / tot["n"],
+        "improvement": float(imp),
+        "improvement_ci": [float(v) for v in np.percentile(bimp, q)],
+        "r_change": None if np.isnan(r) else r,
+        "r_change_ci": None if np.isnan(r) else [float(v) for v in np.nanpercentile(br, q)],
+    }
+
+
+def laplacian(W):
+    d = W.sum(axis=1)
+    di = np.diag(1.0 / np.sqrt(d))
+    lap = np.eye(len(W)) - di @ W @ di
+    e = np.linalg.eigvalsh(lap)
+    assert e.min() >= -1e-10 and e.max() <= 2.0 + 1e-10, "null Laplacian eigenvalues outside [0, 2]"
+    return lap
+
+
+def shuffle_connectome(W, rng):
+    n = len(W)
+    adj = W > 0
+    edges = np.argwhere(np.triu(adj, 1))
+    ne = len(edges)
+    for _ in range(SWAPS_PER_EDGE * ne):
+        e1, e2 = rng.randint(ne, size=2)
+        a, b = edges[e1]
+        c, d = edges[e2]
+        if rng.rand() < 0.5:
+            c, d = d, c
+        if len({a, b, c, d}) < 4 or adj[a, d] or adj[c, b]:
+            continue
+        adj[a, b] = adj[b, a] = adj[c, d] = adj[d, c] = False
+        adj[a, d] = adj[d, a] = adj[c, b] = adj[b, c] = True
+        edges[e1] = (a, d)
+        edges[e2] = (c, b)
+    s = W.sum(axis=1)
+    wv = np.sort(W[np.triu_indices(n, 1)])
+    wv = wv[wv > 0]
+    assert len(wv) == ne
+    left = np.ones(ne, dtype=bool)
+    srem = s.copy()
+    out = np.zeros_like(W)
+    while left.any():
+        live = np.flatnonzero(left)
+        o = np.maximum(srem[edges[live, 0]], 0) * np.maximum(srem[edges[live, 1]], 0)
+        pick = rng.randint(len(live))
+        rank = int((o < o[pick]).sum())
+        i, j = edges[live[pick]]
+        out[i, j] = out[j, i] = wv[rank]
+        srem[i] -= wv[rank]
+        srem[j] -= wv[rank]
+        wv = np.delete(wv, rank)
+        left[live[pick]] = False
+    assert np.allclose(out, out.T) and (out.sum(axis=1) > 0).all()
+    assert ((out > 0).sum(axis=1) == (W > 0).sum(axis=1)).all(), "degree not preserved"
+    return out, float(np.corrcoef(s, out.sum(axis=1))[0, 1])
+
+
+def null_trial(ad, pdp, lnp, ad_tr, pd_tr, test, n_epochs=EPOCHS):
+    adf = fit_rates(ad, lnp, ad_tr, n_epochs=n_epochs)
+    clk = fit_rates(pdp, lnp, pd_tr, k=adf["k"], a=adf["a"], c=1.0, free=("c",), n_epochs=n_epochs)
+    tot = {key: float(val.sum()) for key, val in per_patient(evaluate(test, lnp, adf["k"], adf["a"], clk["c"]), len(test)).items()}
+    imp, r = imp_r(tot)
+    return {"k": adf["k"], "a": adf["a"], "c": clk["c"], "improvement": float(imp), "r_change": float(r)}
+
+
+def ratio_ci(pts, lnp, idx, fit, n_refit, n_epochs=REFIT_EPOCHS):
+    rng = np.random.RandomState(BOOT_SEED)
+    vals = []
+    for b in range(n_refit):
+        s = idx[rng.randint(0, len(idx), size=len(idx))]
+        r = fit_rates(pts, lnp, s, k=fit["k"], a=fit["a"], n_epochs=n_epochs)
+        vals.append(r["a"] / r["k"])
+    q = [(1 - CI_LEVEL) / 2 * 100, (1 + CI_LEVEL) / 2 * 100]
+    return {"a_over_k": fit["a"] / fit["k"], "ci": [float(v) for v in np.percentile(vals, q)] if vals else None, "n_refit": n_refit, "refit_epochs": n_epochs}
+
+
+def signal_check(pts, idx, split_name):
+    d, dy = [], []
+    for i in idx:
+        dv = np.abs(np.diff(pts[i]["values"], axis=0))
+        d.append(dv.ravel())
+        dy.append((dv / np.diff(pts[i]["times"])[:, None]).ravel())
+    out = {"split": split_name, "n_patients": len(idx), "noise_sigma": NOISE_SIGMA, "pure_noise_mean_abs_dx": 2 * NOISE_SIGMA / np.sqrt(np.pi)}
+    if len(idx) < MIN_CELL:
+        out["suppressed"] = True
+        return out
+    out["mean_abs_dx"] = float(np.concatenate(d).mean())
+    out["mean_abs_dx_per_year"] = float(np.concatenate(dy).mean())
+    return out
+
+
+def git_info():
+    here = Path(__file__).resolve().parent
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=here, capture_output=True, text=True).stdout.strip())
+    except OSError:
+        head, dirty = "", None
+    return head or "unknown", dirty
+
+
+def prereg_spec(args):
+    return {
+        "margin_frac": pl.PD_MARGIN_FRAC,
+        "rule": RULE,
+        "rule_thresholds": {"transfer_min_improvement": pl.PD_MARGIN_FRAC, "ci_lower_must_exceed": 0.0},
+        "ad_indomain_reference": {"value": pl.AD_INDOMAIN_REF, "note": "reference only, not a threshold"},
+        "primary_metric": "t>0 Huber improvement over persistence, paired patient bootstrap, percentile CI",
+        "primary_condition": PRIMARY,
+        "comparisons": COMPARISONS,
+        "seed": pl.SEED,
+        "bootstrap_b": BOOT_B,
+        "bootstrap_seed": BOOT_SEED,
+        "ci_level": CI_LEVEL,
+        "ad_source": args.ad_source,
+        "pd_source": args.pd_source,
+        "n_null": args.n_null,
+        "n_refit": args.n_refit,
+        "refit_epochs": REFIT_EPOCHS,
+        "fit_epochs": EPOCHS,
+        "c_bounds": [C_MIN, C_MAX],
+        "lam_grid": LAM_GRID,
+        "forecast_scans": FORECAST_SCANS,
+        "min_cell": MIN_CELL,
+        "clinical": CLINICAL_SPEC,
+    }
+
+
+def write_prereg(spec, path):
+    if pl.PD_MARGIN_FRAC is None:
+        print("[PREREG] STOP: PD_MARGIN_FRAC is None")
+        return 1
+    if path.exists():
+        old = json.loads(path.read_text())
+        if {key: old.get(key) for key in spec} == json.loads(json.dumps(spec)):
+            print(f"[PREREG] {path} already registered with identical content, left unchanged")
+            return 0
+        print(f"[PREREG] STOP: {path} exists with different content. It is never overwritten; move it aside deliberately first.")
+        return 1
+    head, dirty = git_info()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dict(spec, git_head=head, git_dirty=dirty, written_utc=datetime.now(timezone.utc).isoformat()), indent=1))
+    print(f"[PREREG] written: {path} (git {head[:10]}{' dirty' if dirty else ''})")
+    return 0
+
+
+def gate(spec, path):
+    if pl.PD_MARGIN_FRAC is None:
+        print("[PREREG GATE] STOP: PD_MARGIN_FRAC is None, test evaluation refused")
+        return False
+    if not path.exists():
+        print(f"[PREREG GATE] STOP: {path} missing. Run with --write-prereg first; test evaluation refused")
+        return False
+    old = json.loads(path.read_text())
+    want = json.loads(json.dumps(spec))
+    bad = [key for key in want if old.get(key) != want[key]]
+    if bad:
+        print(f"[PREREG GATE] STOP: prereg.json does not match the code/flags on: {', '.join(bad)}. Test evaluation refused")
+        return False
+    head, _ = git_info()
+    print(f"[PREREG GATE] OK: matches {path.name} (registered at git {str(old.get('git_head'))[:10]}, now {head[:10]})")
+    return True
+
+
+def load_ppmi(path, region_order):
+    assert path.exists(), f"{path.name} not found -- run prep_ppmi.py first"
+    _, raw = pl.load_atrophy(path, "PD", region_order)
+    pts, _ = pl.atrophy_score_normalize_patients(raw, "PPMI PD")
+    return pts
+
+
+def load_cohorts(ad_source, pd_source):
+    if ad_source == "synthetic":
+        assert pd_source == "synthetic", "synthetic AD pairs only with synthetic PD"
+        gt, W, L, ad, pdp, _, _ = pl.load_and_validate("synthetic")
+        return gt, W, L, ad, pdp
+    assert pd_source == "ppmi", "real AD pairs only with real PD (ppmi)"
+    gt, W, L, ad_raw, _, _, _ = pl.load_and_validate(ad_source)
+    ad, _ = pl.atrophy_score_normalize_patients(ad_raw, f"{ad_source} AD")
+    pdp = load_ppmi(pl.REAL_DIR / PPMI_PD_NAME, gt["region_order"])
+    return gt, W, L, ad, pdp
+
+
+def show(name, s, label=None):
+    if s.get("suppressed"):
+        print(f"  {name:<30} suppressed (<{MIN_CELL} patients)")
+        return
+    lo, hi = s["improvement_ci"]
+    r = "n/a" if s["r_change"] is None else f"{s['r_change']:.3f} [{s['r_change_ci'][0]:.3f}, {s['r_change_ci'][1]:.3f}]"
+    print(f"  {name:<30} {s['n_patients']:>5} {s['n_points']:>6} {s['huber_model']:>10.6f} {100 * s['improvement']:>+8.2f}% "
+          f"[{100 * lo:+.2f}, {100 * hi:+.2f}]  r={r}{'  -> ' + label if label else ''}")
+
+
+def write_summary(summary, results_dir):
+    results_dir.mkdir(parents=True, exist_ok=True)
+    (results_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+    lines = ["# CrossSpread-ODE transfer summary", "", f"Primary ({PRIMARY}): **{summary['primary_label']}**", "",
+             "| condition | n patients | n points | Huber | vs persistence | 95% CI | r(change) | 95% CI | label |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for name, s in summary["conditions"].items():
+        if s.get("suppressed"):
+            lines.append(f"| {name} | <{MIN_CELL} | suppressed | | | | | | |")
+            continue
+        r = "n/a" if s["r_change"] is None else f"{s['r_change']:.3f}"
+        rci = "" if s["r_change"] is None else f"[{s['r_change_ci'][0]:.3f}, {s['r_change_ci'][1]:.3f}]"
+        lines.append(f"| {name} | {s['n_patients']} | {s['n_points']} | {s['huber_model']:.6f} | {100 * s['improvement']:+.2f}% | "
+                     f"[{100 * s['improvement_ci'][0]:+.2f}, {100 * s['improvement_ci'][1]:+.2f}] | {r} | {rci} | {summary['labels'].get(name, '')} |")
+    nl = summary["nulls"]
+    lines += ["", "## Fits", ""] + [f"- {key}: {json.dumps(val)}" for key, val in summary["fits"].items()]
+    lines += ["", "## a/k (clock-free shape)", ""] + [f"- {key}: {val['a_over_k']:.4f} CI {val['ci']} (n_refit={val['n_refit']})" for key, val in summary["ratios"].items()]
+    lines += ["", "## Shuffled-connectome nulls (each with its own AD k,a refit)", "",
+              f"- n_null: {nl['n_null']}, real improvement: {100 * nl['real_improvement']:+.2f}%, empirical p: {nl['p']}",
+              f"- null improvement min/median/max: {nl['improvement_range']}", f"- mean strength correlation: {nl['mean_strength_corr']}"]
+    lines += ["", "## PD signal check", "", f"- {json.dumps(summary['signal'])}", "", "## Skipped", ""] + [f"- {key}: {val}" for key, val in SKIPPED.items()]
+    (results_dir / "summary.md").write_text("\n".join(lines) + "\n")
+
+
+def run(args):
+    results_dir = Path(args.results_dir) if getattr(args, "results_dir", None) else pl.BASE_DIR / "results"
+    spec = prereg_spec(args)
+    path = results_dir / "prereg.json"
+    if args.write_prereg:
+        return write_prereg(spec, path)
+    if not gate(spec, path):
+        return 1
+    gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source)
+    ad_tr, ad_va, ad_te = pl.patient_split(len(ad))
+    pd_tr, pd_va, pd_te = pl.patient_split(len(pdp))
+    print(f"\n[TRANSFER SPLITS] AD train={len(ad_tr)} val={len(ad_va)} test={len(ad_te)} | PD train={len(pd_tr)} val={len(pd_va)} test={len(pd_te)}")
+    sig = signal_check(pdp, pd_tr, "PD train")
+    print(f"\n[PD SIGNAL CHECK] split={sig['split']} n_patients={sig['n_patients']} (PD test never used)")
+    if not sig.get("suppressed"):
+        print(f"  mean |dx| between consecutive scans: {sig['mean_abs_dx']:.4f} ({sig['mean_abs_dx_per_year']:.4f}/yr) "
+              f"vs noise sigma {NOISE_SIGMA}; pure noise alone gives {sig['pure_noise_mean_abs_dx']:.4f}")
+    print("\n[FITS] AD k,a on AD train; PD k,a on PD train; clock c on PD train with AD k,a frozen")
+    adf = fit_rates(ad, L, ad_tr)
+    pdf = fit_rates(pdp, L, pd_tr)
+    clk = fit_rates(pdp, L, pd_tr, k=adf["k"], a=adf["a"], c=1.0, free=("c",))
+    print(f"  AD: k={adf['k']:.4f} a={adf['a']:.4f} | PD refit: k={pdf['k']:.4f} a={pdf['a']:.4f} | PD clock c={clk['c']:.4f}")
+    m = FORECAST_SCANS
+    val_f = [pdp[i] for i in pd_va if len(pdp[i]["times"]) > m]
+    lam_scores, lam = {}, None
+    if len(val_f) >= MIN_CELL:
+        for v in LAM_GRID:
+            cs = fit_patient_clock(val_f, L, adf["k"], adf["a"], clk["c"], v, m)
+            pp = per_patient(evaluate(val_f, L, adf["k"], adf["a"], cs, skip=m), len(val_f))
+            lam_scores[str(v)] = float(pp["hm"].sum() / pp["n"].sum())
+        lam = min(LAM_GRID, key=lambda v: lam_scores[str(v)])
+        print(f"  per-patient clock ridge lam chosen on PD val ({len(val_f)} patients): {lam}")
+    else:
+        print(f"  per-patient clock skipped: PD val has <{MIN_CELL} patients with >{m} scans")
+    print(f"\n[a/k BOOTSTRAP] {args.n_refit} warm-started refits per cohort on its train split")
+    ratios = {"AD": ratio_ci(ad, L, ad_tr, adf, args.n_refit), "PD": ratio_ci(pdp, L, pd_tr, pdf, args.n_refit)}
+    for key, val in ratios.items():
+        print(f"  {key}: a/k={val['a_over_k']:.4f} CI={val['ci']}")
+    test = [pdp[i] for i in pd_te]
+    ka = (adf["k"], adf["a"])
+    cond = {"persistence": None}
+    cond["zero_shot"] = summarize(per_patient(evaluate(test, L, *ka), len(test)))
+    cond["clock_only"] = summarize(per_patient(evaluate(test, L, *ka, clk["c"]), len(test)))
+    cond["pd_refit"] = summarize(per_patient(evaluate(test, L, pdf["k"], pdf["a"]), len(test)))
+    cond["zero_shot_all_pd"] = summarize(per_patient(evaluate(pdp, L, *ka), len(pdp)))
+    test_f = [p for p in test if len(p["times"]) > m]
+    if lam is not None and len(test_f) >= MIN_CELL:
+        cs = fit_patient_clock(test_f, L, *ka, clk["c"], lam, m)
+        cond["patient_clock_forecast"] = summarize(per_patient(evaluate(test_f, L, *ka, cs, skip=m), len(test_f)))
+        cond["clock_only_forecast_subset"] = summarize(per_patient(evaluate(test_f, L, *ka, clk["c"], skip=m), len(test_f)))
+    ad_test = [ad[i] for i in ad_te]
+    cond["ad_indomain"] = summarize(per_patient(evaluate(ad_test, L, *ka), len(ad_test)))
+    base = cond["clock_only"]
+    cond["persistence"] = {key: base[key] for key in ("n_patients", "n_points")} if not base.get("suppressed") else base
+    if not base.get("suppressed"):
+        cond["persistence"].update({"huber_model": base["huber_persistence"], "huber_persistence": base["huber_persistence"],
+                                    "improvement": 0.0, "improvement_ci": [0.0, 0.0], "r_change": None, "r_change_ci": None})
+    labels = {}
+    for name in ("clock_only", "zero_shot", "zero_shot_all_pd", "patient_clock_forecast"):
+        s = cond.get(name)
+        if s and not s.get("suppressed"):
+            labels[name] = classify(s["improvement"], s["improvement_ci"][0])
+    print(f"\n[NULLS] {args.n_null} degree/strength-preserving shuffles, each with its own AD k,a refit, then c on PD train")
+    rng = np.random.RandomState(NULL_SEED)
+    nulls = []
+    for j in range(args.n_null):
+        wn, sc = shuffle_connectome(W, rng)
+        res = null_trial(ad, pdp, laplacian(wn), ad_tr, pd_tr, test)
+        res["strength_corr"] = sc
+        nulls.append(res)
+        print(f"  null {j + 1}/{args.n_null}: improvement={100 * res['improvement']:+.2f}% r={res['r_change']:.3f} strength corr={sc:.3f}")
+    real_imp = base.get("improvement", float("nan"))
+    ni = np.array([v["improvement"] for v in nulls])
+    p = float((1 + (ni >= real_imp).sum()) / (1 + len(ni))) if len(ni) else None
+    for key, val in SKIPPED.items():
+        print(f"  [{key}] {val}")
+    print("\n[TRANSFER RESULTS -- PD test, t>0 only, paired patient bootstrap B=2000 seed 42]")
+    print(f"  {'condition':<30} {'n_pat':>5} {'n_pts':>6} {'Huber':>10} {'vs pers':>9}  95% CI  r(change) [95% CI]")
+    for name, s in cond.items():
+        show(name, s, labels.get(name))
+    primary = labels.get(PRIMARY, "none")
+    if not base.get("suppressed"):
+        pl.check_beats_persistence_margin(base["huber_model"], base["huber_persistence"], pl.PD_MARGIN_FRAC, "clock-only", "AD->PD transfer")
+    print(f"\n[PRE-REGISTERED VERDICT] primary={PRIMARY}: {primary.upper()} "
+          f"(AD in-domain reference {100 * pl.AD_INDOMAIN_REF:.1f}%, reference only)")
+    summary = {
+        "primary_condition": PRIMARY, "primary_label": primary, "labels": labels, "conditions": cond,
+        "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_scores_val": lam_scores},
+        "ratios": ratios, "signal": sig, "skipped": SKIPPED,
+        "nulls": {"n_null": len(nulls), "real_improvement": real_imp, "p": p, "trials": nulls,
+                  "improvement_range": [float(ni.min()), float(np.median(ni)), float(ni.max())] if len(ni) else None,
+                  "mean_strength_corr": float(np.mean([v["strength_corr"] for v in nulls])) if nulls else None},
+        "prereg": {key: spec[key] for key in ("margin_frac", "primary_condition", "ad_source", "pd_source", "n_null", "n_refit")},
+    }
+    write_summary(summary, results_dir)
+    print(f"\n[RESULTS] wrote {results_dir / 'summary.json'} and summary.md (aggregates only)")
+    return 0
+
+
+def self_test():
+    from prep_oasis import REGION_ORDER
+    print("# SELF-TEST -- synthetic only, no real file is read")
+    rng = np.random.RandomState(7)
+    ids = [f"PPMI{3000 + i}" for i in range(33)]
+    rows = []
+    for i, pid in enumerate(ids):
+        nt = 1 if i >= 30 else 2 + i % 3
+        base = rng.normal(-0.5, 1.0, len(REGION_ORDER))
+        for t in range(nt):
+            rows.append([pid, float(t)] + list(base - 0.1 * t + rng.normal(0, 0.1, len(REGION_ORDER))))
+    with tempfile.TemporaryDirectory(prefix="transfer_selftest_") as tmp:
+        path = Path(tmp) / PPMI_PD_NAME
+        pd.DataFrame(rows, columns=["patient_id", "time_years"] + REGION_ORDER).sample(frac=1, random_state=1).to_csv(path, index=False)
+        buf = StringIO()
+        with redirect_stdout(buf):
+            pts = load_ppmi(path, REGION_ORDER)
+        text = buf.getvalue()
+    sys.stdout.write(text)
+    assert len(pts) == 30, "single-scan patients not dropped"
+    assert all((np.diff(p["times"]) > 0).all() for p in pts), "times not sorted"
+    vals = np.concatenate([p["values"] for p in pts])
+    assert vals.shape[1] == 82 and vals.min() >= 0.0 and vals.max() <= 1.0, "burden outside [0, 1]"
+    assert not any(pid in text for pid in ids) and re.search(r"PPMI\d+", text) is None, "an id reached stdout"
+    print(f"[SELF-TEST] PASSED: {len(pts)} patients loaded, burden in [0, 1], no id in output")
+    return 0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    if ap.parse_args().self_test:
+        sys.exit(self_test())
