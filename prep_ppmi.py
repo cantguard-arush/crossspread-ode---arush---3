@@ -3,7 +3,7 @@ pipeline.py consumes, as a SEPARATE cohort from OASIS-3 and ADNI.
 
 1. THERE IS NO SCAN DATE. 
 2. THERE IS NO FIELD-STRENGTH OR SCANNER COLUMN.
-3. THE COVARIATE IS BASELINE AGE, NOT AGE AT SCAN.
+3. THE COVARIATE IS AGE AT SCAN, AS IN ADNI.
 4. DIAGNOSIS COMES FROM THREE FILES THAT ARE RECONCILED, NOT PICKED BETWEEN.
 5. THE PD LABEL VALUE IS INFERRED FROM THE DATA, NOT CONFIGURED
 
@@ -106,6 +106,7 @@ PPMI_INPUT_DIR = os.environ.get("PPMI_DATA_DIR", "")
 # the two under different names. The guard in save_output refuses to write to any
 # of the other cohorts' filenames.
 OUT_CSV_NAME = "Pd_atrophy_PPMI.csv"
+HC_CSV_NAME = "Hc_atrophy_PPMI.csv"
 PROTECTED_OUTPUT_NAMES = {
     "Ad_atrophy_real.csv", "Pd_atrophy_real.csv",
     "Ad_atrophy_ADNI.csv", "Ad_atrophy_ADNI_early.csv",
@@ -934,7 +935,7 @@ def attach_covariates(scans, age_frame, sex_frame):
 
 # Compute covariate-adjusted w-scores relative to healthy controls for PPMI.
 def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
-    """Convert every raw measurement to a BASELINE-AGE- AND SEX-ADJUSTED w-score.
+    """Convert every raw measurement to an AGE-AT-SCAN- AND SEX-ADJUSTED w-score.
 
     THIS IS THE PPMI VARIANT. Three sibling functions now exist and they produce
     different numbers from the same input, so they are deliberately named apart and
@@ -942,12 +943,12 @@ def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
 
       prep_oasis.compute_wscores            plain z-score, no covariates
       prep_adni.compute_wscores_adjusted    age-at-scan + sex + FIELD STRENGTH
-      this one                              BASELINE age + sex, NO field strength
+      this one                              age-at-scan + sex, NO field strength
 
     Per region, the procedure mirrors prep_adni.compute_wscores_adjusted:
-      1. Among CONTROLS only, fit  value ~ 1 + baseline_age + sex  by least squares.
+      1. Among CONTROLS only, fit  value ~ 1 + age_at_scan + sex  by least squares.
       2. For EVERY scan, control and patient alike, take the residual
-         value - predicted(their own baseline age and sex).
+         value - predicted(their own age at that scan and sex).
       3. Divide by the standard deviation of the CONTROL residuals.
 
     Fitting on controls only is what makes this a w-score rather than a residual
@@ -962,11 +963,12 @@ def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
     between PPMI sites, and if one exists it is still inside these w-scores. Treat
     that as an open limitation of this cohort, not as evidence of its absence.
 
-    Baseline age rather than age at scan is the deliberate difference from prep_adni,
-    for the reason given in the module docstring: age at scan advances with the
-    trajectory, so regressing it out would remove part of the within-subject change
-    the model is fitted to. Baseline age is subject-constant and removes only the
-    between-subject age differences.
+    Age at scan, as in prep_adni, so both cohorts remove healthy aging from each
+    trajectory the same way. With baseline age instead, normal aging would stay in the
+    PD trajectories and the frozen AD rule could look predictive by forecasting
+    ordinary aging. The age slope is fitted on controls at different ages
+    (cross-sectional), so it approximates the within-person aging rate but is not the
+    same thing; that is a stated limitation. Baseline age is still used for time_years.
 
     Sign convention is unchanged from prep_oasis: cortical thickness and subcortical
     volume both DECREASE with atrophy, so more atrophy is a more NEGATIVE w-score.
@@ -980,7 +982,7 @@ def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
     result = pd.DataFrame(index=df.index, columns=REGION_ORDER, dtype=np.float64)
 
     # --- Build the design matrix once; it is the same for every region ---
-    age = pd.to_numeric(df["_baseline_age"], errors="coerce").values.astype(np.float64)
+    age = pd.to_numeric(df["_age_at_visit"], errors="coerce").values.astype(np.float64)
     sex = pd.to_numeric(df["_sex01"], errors="coerce").values.astype(np.float64)
     X = np.column_stack([np.ones_like(age), age, sex])
     n_terms = X.shape[1]
@@ -1013,7 +1015,7 @@ def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
         # --- Check the covariates are separable before trusting the fit ---
         Xc = X[fit_rows]
         if np.linalg.matrix_rank(Xc) < n_terms:
-            print(f"  WARNING: rank-deficient design for {target_region} — baseline age "
+            print(f"  WARNING: rank-deficient design for {target_region} — age at scan "
                   f"and sex are not separable in the control set")
             n_warn += 1
 
@@ -1021,7 +1023,7 @@ def compute_wscores_adjusted_ppmi(df, col_map, control_mask, icv=False):
         beta, *_ = np.linalg.lstsq(Xc, y[fit_rows], rcond=None)
         age_slopes.append(beta[1])
 
-        # --- Residual for every scan, against its own baseline age and sex ---
+        # --- Residual for every scan, against its own age at scan and sex ---
         resid = y - X @ beta
         resid[~covariates_ok] = np.nan
 
@@ -1457,7 +1459,7 @@ def save_output(out_df, out_dir):
 
 
 # Run the full PPMI preprocessing pipeline and write the PD-ready CSV.
-def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=False, icv=False):
+def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=False, icv=False, export_controls=False):
     """Run the conversion: raw PPMI files in, one model-ready PD cohort CSV out.
 
     Returns 0 on success and 1 on any [STOP]. Every stage that can go wrong stops and
@@ -1730,7 +1732,7 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
         return 1
 
     # ---------------------------------------------------------------- w-scores
-    print(f"\n[STEP 7] Baseline-age- and sex-adjusted w-scores "
+    print(f"\n[STEP 7] Age-at-scan- and sex-adjusted w-scores "
           f"(fit on {int(control_mask.sum())} control scans)")
     wscores = compute_wscores_adjusted_ppmi(fs, col_map, control_mask, icv=icv)
     n_nan = int(wscores.isnull().sum().sum())
@@ -1824,6 +1826,23 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
         return 1
     print(f"\n[SAVED] {path}")
     print(f"  {out_df.shape[0]} rows x {out_df.shape[1]} columns")
+    if export_controls:
+        hc_df = pd.DataFrame()
+        hc_df["patient_id"] = ("PPMI" + fs.loc[control_mask, c_patno].astype(str)).values
+        hc_df["time_years"] = fs.loc[control_mask, "time_years"].values
+        hc_w = wscores[control_mask]
+        for region in REGION_ORDER:
+            hc_df[region] = hc_w[region].values
+        hc_df = hc_df.dropna().drop_duplicates(subset=["patient_id", "time_years"])
+        hc_counts = hc_df["patient_id"].value_counts()
+        hc_df = hc_df[hc_df["patient_id"].isin(hc_counts[hc_counts >= 2].index)]
+        hc_df = hc_df.sort_values(["patient_id", "time_years"]).reset_index(drop=True)
+        hc_path = Path(out_dir) / HC_CSV_NAME
+        hc_df.to_csv(hc_path, index=False)
+        print(f"\n[HC EXPORT] {hc_path}")
+        print(f"  {hc_df.shape[0]} control scans from {hc_df['patient_id'].nunique()} controls with 2+ scans")
+        print(f"  RAW w-scores, before any clip. These controls also define the reference,")
+        print(f"  so their w-scores are in-sample. Used only for the measurement-noise estimate.")
     print(f"  Column order matches REGION_ORDER: "
           f"{list(out_df.columns[2:]) == REGION_ORDER}")
     print(f"  RAW w-scores, unflipped and unscaled — pipeline.py applies")
@@ -1833,7 +1852,6 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     return 0
 
 
-# Run an end-to-end synthetic validation of the whole PPMI pipeline.
 def check_age_precision(input_dir=None):
     input_dir = input_dir or PPMI_INPUT_DIR
     if not input_dir or not Path(input_dir).is_dir():
@@ -1875,6 +1893,38 @@ def check_age_precision(input_dir=None):
     return 0
 
 
+def check_aging_removed():
+    import contextlib
+    import io
+    rng = np.random.default_rng(11)
+    n_sub, n_scan, slope = 300, 3, -0.10
+    sub = np.repeat(np.arange(n_sub), n_scan)
+    base = rng.uniform(50, 80, n_sub)
+    age = base[sub] + np.tile(np.arange(n_scan, dtype=np.float64), n_sub)
+    effect = rng.normal(0.0, 1.0, n_sub)
+    df = pd.DataFrame({"_age_at_visit": age, "_baseline_age": base[sub],
+                       "_sex01": rng.integers(0, 2, n_sub).astype(np.float64)[sub]})
+    col_map = {}
+    for i, region in enumerate(REGION_ORDER):
+        df[f"v{i}"] = 5.0 + slope * age + effect[sub] + rng.normal(0.0, 0.2, len(df))
+        col_map[region] = f"v{i}"
+    controls = np.ones(len(df), dtype=bool)
+
+    def drift(frame):
+        with contextlib.redirect_stdout(io.StringIO()):
+            w = compute_wscores_adjusted_ppmi(frame, col_map, controls)
+        per_scan = w[REGION_ORDER].values.mean(axis=1).reshape(n_sub, n_scan)
+        return float((per_scan[:, 1:] - per_scan[:, :-1]).mean())
+
+    new = drift(df)
+    old = drift(df.assign(_age_at_visit=df["_baseline_age"]))
+    assert abs(new) < 0.02, f"age-at-scan adjustment left control drift {new:.4f} per year"
+    assert old < -0.05, f"baseline-age adjustment should leave drift near -0.1, got {old:.4f}; the check cannot tell the two apart"
+    print(f"[AGING CHECK] control w-score drift per year with a planted slope of {slope}: "
+          f"age at scan {new:+.4f}, baseline age {old:+.4f}")
+
+
+# Run an end-to-end synthetic validation of the whole PPMI pipeline.
 def self_test():
     """Generate a synthetic cohort, run the whole pipeline on it, check the output.
 
@@ -1887,7 +1937,7 @@ def self_test():
     with tempfile.TemporaryDirectory(prefix="prep_ppmi_selftest_") as tmp:
         data_dir = generate_synthetic_ppmi(Path(tmp) / "input")
         out_dir = Path(tmp) / "output"
-        code = main(input_dir=data_dir, out_dir=out_dir, allow_placeholders=True)
+        code = main(input_dir=data_dir, out_dir=out_dir, allow_placeholders=True, export_controls=True)
         if code != 0:
             print("\n[SELF-TEST] FAILED — main() stopped; see the [STOP] above.")
             return 1
@@ -1902,6 +1952,11 @@ def self_test():
         counts = out["patient_id"].value_counts()
         assert int((counts >= 2).sum()) >= 1, "no patient has 2+ timepoints"
         assert np.isfinite(out[REGION_ORDER].values).all(), "non-finite w-scores"
+        hc = pd.read_csv(out_dir / HC_CSV_NAME)
+        assert list(hc.columns) == expected and not hc.isnull().values.any(), "control export schema or NaNs"
+        assert (hc["patient_id"].value_counts() >= 2).all(), "control export holds a single-scan subject"
+        assert not set(hc["patient_id"]) & set(out["patient_id"]), "a subject is in both the PD and control exports"
+        check_aging_removed()
 
         print("\n[SELF-TEST] PASSED")
         print(f"  schema: {len(out.columns)} columns = patient_id, time_years, 82 regions")
@@ -1923,6 +1978,8 @@ if __name__ == "__main__":
                         help="generate synthetic data and run end to end; reads no real file")
     parser.add_argument("--icv", action="store_true",
                         help="add a head-size covariate (PPMI_COLUMNS['icv']) to the w-score adjustment. Off by default.")
+    parser.add_argument("--export-controls", action="store_true",
+                        help="also write Hc_atrophy_PPMI.csv (raw w-scores of controls with 2+ scans) for the measurement-noise estimate. Off by default.")
     parser.add_argument("--check-age-precision", action="store_true",
                         help="print group-level age_at_visit precision and visit-gap statistics, then exit")
     args = parser.parse_args()
@@ -1932,4 +1989,4 @@ if __name__ == "__main__":
     if args.check_age_precision:
         sys.exit(check_age_precision(args.input_dir))
     sys.exit(main(input_dir=args.input_dir, out_dir=args.out_dir,
-                  ground_truth=args.ground_truth, icv=args.icv))
+                  ground_truth=args.ground_truth, icv=args.icv, export_controls=args.export_controls))

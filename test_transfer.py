@@ -180,7 +180,7 @@ def test_check_paste():
 def test_self_tests():
     env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE")
     out = []
-    for script in ("transfer.py",):
+    for script in ("transfer.py", "prep_ppmi.py"):
         r = subprocess.run([sys.executable, script, "--self-test"], cwd=HERE, capture_output=True, text=True, env=env)
         assert r.returncode == 0, f"{script} --self-test failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
         out.append(script)

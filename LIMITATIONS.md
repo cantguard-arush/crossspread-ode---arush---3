@@ -19,7 +19,7 @@ Offline benchmark on retrospective data. Nothing here is a diagnostic or a predi
 
 ## Data
 
-- The cohorts are on different scales: OASIS-3 is a plain z-score; ADNI is adjusted for age at scan, sex and field strength; PPMI is currently adjusted for baseline age and sex with no scanner term. ADNI scores therefore remove healthy aging from each trajectory and PPMI scores do not, so a PD gain over persistence could include normal aging until this is changed.
+- The cohorts are on different scales: OASIS-3 is a plain z-score; ADNI is adjusted for age at scan, sex and field strength; PPMI is adjusted for age at scan and sex with no scanner term. Both ADNI and PPMI therefore remove healthy aging from each trajectory the same way. The age slope is estimated across controls of different ages (cross-sectional), so it only approximates the aging rate within a person.
 - No harmonisation between cohorts. No intracranial volume correction unless `--icv` is used, and `--icv` currently adjusts every region.
 - PPMI has no scan dates. Time is age at visit minus the earliest retained scan age, and visit order is reconstructed from the data. The precision of age at visit is checked with `prep_ppmi.py --check-age-precision`.
 - There is no stage or duration filter on PPMI unless `--pd-max-years` is used with `--mode transfer`.
