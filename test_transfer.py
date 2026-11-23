@@ -14,11 +14,11 @@ from scipy.integrate import solve_ivp
 from scipy.stats import spearmanr
 import pipeline as pl
 import transfer as tf
+from check_paste import ID_PATTERNS, scan
 
 HERE = Path(__file__).resolve().parent
 BASELINE = HERE.parent / "baseline"
 TOL = 1e-9
-ID_PATTERNS = [r"(AD|PD)_\d{3}", r"OAS3\d+", r"\d{3}_S_\d{4}", r"PPMI\d+"]
 
 
 def quiet(fn, *a, **kw):
@@ -130,14 +130,14 @@ def test_gate():
         reg = json.loads(p.read_text())
         assert reg["margin_frac"] == 0.02 and reg["primary_condition"] == "clock_only"
         assert reg["ad_indomain_reference"] == {"value": 0.035, "note": "reference only, not a threshold"}
-        assert reg["clinical"]["summary"] == "N=2 primary, N=3 sensitivity, primary model without slope"
-        for key, val in (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot")):
+        assert "clinical" not in reg and reg["split_fractions"] == {"ad": [0.7, 0.15], "pd": [0.7, 0.15]}
+        for key, val in (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot"), ("split_fractions", {"ad": [0.7, 0.15], "pd": [0.4, 0.2]})):
             bad = dict(reg, **{key: val})
             p.write_text(json.dumps(bad))
             assert not quiet(tf.gate, spec, p), f"gate passed with changed {key}"
         before = p.read_text()
         assert quiet(tf.write_prereg, spec, p) == 1 and p.read_text() == before, "prereg.json overwritten"
-    return "refuses missing, refuses 4 single-field changes, never overwrites, accepts match"
+    return "refuses missing, refuses 5 single-field changes, never overwrites, accepts match"
 
 
 def test_r_change():
@@ -152,6 +152,29 @@ def test_r_change():
     small = tf.summarize(tf.per_patient(tf.evaluate(pts[:9], L, k, a), 9))
     assert small.get("suppressed"), "9 patients not suppressed"
     return f"noise-free r={s['r_change']:.6f}; zero-change prediction gives n/a; 9-patient cell suppressed"
+
+
+def test_split_fractions():
+    for n in (7, 33, 100, 544):
+        old = np.random.RandomState(pl.SEED).permutation(n)
+        tr, va, te = pl.patient_split(n)
+        assert (tr == old[:int(0.70 * n)]).all() and (va == old[int(0.70 * n):int(0.70 * n) + int(0.15 * n)]).all(), "default split changed"
+    tr, va, te = pl.patient_split(100, fractions=(0.4, 0.2))
+    assert (len(tr), len(va), len(te)) == (40, 20, 40), (len(tr), len(va), len(te))
+    assert sorted(np.concatenate([tr, va, te])) == list(range(100)), "split is not a partition"
+    return "default 70/15/15 unchanged for 4 sizes; (0.4, 0.2) gives 40/20/40; partition holds"
+
+
+def test_check_paste():
+    assert scan("loaded 12 patients\nfit k=0.0366") == [], "clean text flagged"
+    planted = {"PPMI3001": 1, "OAS30001": 2, "002_S_0295": 3, "AD_042": 4, "PD_007": 5}
+    for pid in planted:
+        assert scan(f"line one\nsubject {pid} here"), f"{pid} not caught"
+    r = subprocess.run([sys.executable, "check_paste.py"], cwd=HERE, input="x\nPPMI3001\n", capture_output=True, text=True)
+    assert r.returncode == 1 and "PPMI3001" not in r.stdout + r.stderr, "scrubber echoed the id or passed it"
+    r = subprocess.run([sys.executable, "check_paste.py"], cwd=HERE, input="fine\n", capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout == "fine\n", "clean text not passed through unchanged"
+    return f"{len(ID_PATTERNS)} patterns; 5 planted ids caught and not echoed; clean text passes through"
 
 
 def test_self_tests():
@@ -216,7 +239,7 @@ def test_default_run_identical():
     return f"default synthetic run byte-identical to baseline ({len(old)} lines)"
 
 
-TESTS = [test_classify, test_gate, test_r_change, test_self_tests, test_c_recovery, test_c_identity,
+TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":

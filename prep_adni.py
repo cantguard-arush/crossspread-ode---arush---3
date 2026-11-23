@@ -919,17 +919,18 @@ def build_stage_matched_cohort(fsx, demo, wscores, ad_mask, window_years):
     removes the easiest way to learn the shortcut; pipeline.check_beats_persistence_margin
     is the separate check for whether it was learned anyway.
 
-    MEASURED RESULT [2026-08-23]: this assumption was tested on real data and found
-    backwards -- persistence's own error DECREASED 16.8% on the stage-matched cohort
-    versus the full cohort, meaning late-stage patients carried more signal, not more
-    of the null shortcut. Cohort is retained for PPMI stage-comparability; the
-    predict-no-change rationale is retracted.
+    MEASURED RESULT [2026-08-23]: persistence's own error on the stage-matched
+    cohort's held-out set was 16.8% lower than on the full cohort's (t>0 Huber
+    0.002945 on 884 stage-matched patients vs 0.003541 on 544 full). The two held-out
+    sets come from different cohorts, so this is not a controlled comparison. It is
+    consistent with the stage-matched cohort holding milder patients plus the clip
+    at 0, and it does not show that late-stage patients carry more signal. The
+    predict-no-change rationale above is therefore neither confirmed nor refuted by
+    it. The cohort is retained for PPMI stage comparability. See LIMITATIONS.md.
 
-    The retracted paragraph is left above rather than deleted, so the record shows
-    what was believed and why it was reasonable before it was measured. Same
-    principle as the retracted "caution mechanism" framing from OASIS-3. Supporting
-    numbers, both cohorts, held-out test sets, t>0 only: persistence Huber 0.003541
-    (544 full) vs 0.002945 (884 stage-matched). See LIMITATIONS.md.
+    The paragraph above is left in place rather than deleted, so the record shows
+    what was believed and why it was reasonable. Same principle as the retracted
+    "caution mechanism" framing from OASIS-3.
 
     The w-scores are NOT recomputed. `wscores` is the same control-fitted surface the
     main cohort uses, so a scan appearing in both files carries an identical value in

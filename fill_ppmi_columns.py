@@ -3,7 +3,6 @@ import ast
 import csv
 import re
 import shutil
-import string
 import sys
 from collections import Counter
 from pathlib import Path
@@ -75,31 +74,19 @@ def fill_block(src, values):
         block = pat.sub(lambda m: m.group(1) + quote(val), block, count=1)
     return src[:start] + block + src[end:]
 
-def find_data_dir():
-    roots = [Path.home()] + [Path(f"{d}:/") for d in string.ascii_uppercase if Path(f"{d}:/").exists() and d != "C"]
-    for root in roots:
-        print(f"searching {root} for the PPMI csv files...")
-        for p in root.rglob("FS7_APARC_CTH*.csv"):
-            return p.parent
-    return None
-
 def main():
     here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-dir", default=None)
+    ap.add_argument("--data-dir", required=True)
     ap.add_argument("--script", default=str(here / "prep_ppmi.py"))
-    ap.add_argument("--out", default=str(Path.home() / "Documents" / "ppmi_run" / "prep_ppmi_filled.py"))
+    ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if not Path(a.script).is_file():
         print(f"[stop] cannot find {a.script}, put prep_ppmi.py in the same folder as this file")
         return 1
-    if a.data_dir is None:
-        found_dir = find_data_dir()
-        if found_dir is None:
-            a.data_dir = input("could not find them, paste the full path of the folder holding the PPMI csv files: ").strip().strip('"')
-        else:
-            a.data_dir = str(found_dir)
-            print(f"using data folder: {a.data_dir}")
+    if not Path(a.data_dir).is_dir():
+        print(f"[stop] not a folder: {a.data_dir}")
+        return 1
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     oasis = here / "prep_oasis.py"
     if oasis.is_file():
@@ -108,9 +95,6 @@ def main():
         print("[warn] prep_oasis.py not next to this file, copy it into the output folder yourself")
     if Path(a.out).resolve() == Path(a.script).resolve():
         print("[stop] --out must be a different file from --script")
-        return 1
-    if not Path(a.data_dir).is_dir():
-        print(f"[stop] not a folder: {a.data_dir}")
         return 1
     found = find_columns(a.data_dir)
     values, missing = {}, []

@@ -18,9 +18,10 @@ biological finding.
     python pipeline.py --data-source adni       (real ADNI data, Steps 2-4 only)
     python pipeline.py --data-source adni-early (ADNI stage-matched, Steps 2-4 only)
 
-adni and adni-early are separate runs over separate files. adni-early is a SUBSET of
-adni's patients -- the stage-matched, amyloid-confirmed slice -- so the two are a
-within-cohort stage contrast, never pooled and never averaged together.
+adni and adni-early are separate runs over separate files. adni-early is a different,
+larger cohort (it adds MCI-labelled patients that adni excludes and keeps only early
+AD scans), not a subset of adni. The two share some patients, so they are a stage
+contrast, never pooled and never averaged together.
 
 The two real cohorts are separate runs, never one merged run. OASIS-3 and ADNI
 come from different scanners, sites and protocols with no cross-cohort
@@ -325,9 +326,9 @@ def load_and_validate(data_source="synthetic"):
             pd_path = REAL_DIR / "Pd_atrophy_ADNI.csv"
         else:
             # The stage-matched slice is its own file and its own run, never merged
-            # with the full cohort above and never averaged against it: it is a
-            # SUBSET of the same patients, so pooling the two would double-count them
-            # and comparing them is a within-cohort stage contrast, not two cohorts.
+            # with the full cohort above and never averaged against it: it shares
+            # patients with the full cohort, so pooling the two would double-count them
+            # and comparing them is a stage contrast, not two independent cohorts.
             ad_path = REAL_DIR / "Ad_atrophy_ADNI_early.csv"
             pd_path = REAL_DIR / "Pd_atrophy_ADNI_early.csv"
         assert conn_path.exists(), (
@@ -394,8 +395,8 @@ def load_and_validate(data_source="synthetic"):
 
 # --- Step 2: train/val/test split and the mean baseline ---
 
-def patient_split(n_patients, seed=SEED):
-    """Split patients 70/15/15 into train, validation and test index arrays.
+def patient_split(n_patients, seed=SEED, fractions=(0.70, 0.15)):
+    """Split patients into train, validation and test index arrays (70/15/15 by default).
 
     The split is patient-level, not scan-level. If one person's year-0 scan were in
     training and their year-3 scan in test, the model would already have seen that
@@ -410,9 +411,9 @@ def patient_split(n_patients, seed=SEED):
     rng = np.random.RandomState(seed)
     idx = rng.permutation(n_patients)
 
-    # --- Cut at 70% and 85%, giving the remainder to test ---
-    n_train = int(0.70 * n_patients)
-    n_val = int(0.15 * n_patients)
+    # --- Cut at the train and train+validation fractions, giving the remainder to test ---
+    n_train = int(fractions[0] * n_patients)
+    n_val = int(fractions[1] * n_patients)
     train_idx = idx[:n_train]
     val_idx = idx[n_train:n_train + n_val]
     test_idx = idx[n_train + n_val:]

@@ -26,7 +26,8 @@ CI_LEVEL = 0.95
 MIN_CELL = 10
 NOISE_SIGMA = 0.02
 FORECAST_SCANS = 2
-LAM_GRID = [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
+SPLIT_FRACTIONS = {"ad": (0.70, 0.15), "pd": (0.70, 0.15)}
+LAM_GRID = [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0]
 SWAPS_PER_EDGE = 10
 PRIMARY = "clock_only"
 PPMI_PD_NAME = "Pd_atrophy_PPMI.csv"
@@ -354,6 +355,7 @@ def prereg_spec(args):
         "primary_condition": PRIMARY,
         "comparisons": COMPARISONS,
         "seed": pl.SEED,
+        "split_fractions": {key: list(val) for key, val in SPLIT_FRACTIONS.items()},
         "bootstrap_b": BOOT_B,
         "bootstrap_seed": BOOT_SEED,
         "ci_level": CI_LEVEL,
@@ -367,7 +369,6 @@ def prereg_spec(args):
         "lam_grid": LAM_GRID,
         "forecast_scans": FORECAST_SCANS,
         "min_cell": MIN_CELL,
-        "clinical": CLINICAL_SPEC,
     }
     if getattr(args, "pd_max_years", None) is not None:
         spec["pd_max_years"] = args.pd_max_years
@@ -474,8 +475,8 @@ def run(args):
     if not gate(spec, path):
         return 1
     gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source, getattr(args, "pd_max_years", None))
-    ad_tr, ad_va, ad_te = pl.patient_split(len(ad))
-    pd_tr, pd_va, pd_te = pl.patient_split(len(pdp))
+    ad_tr, ad_va, ad_te = pl.patient_split(len(ad), fractions=SPLIT_FRACTIONS["ad"])
+    pd_tr, pd_va, pd_te = pl.patient_split(len(pdp), fractions=SPLIT_FRACTIONS["pd"])
     print(f"\n[TRANSFER SPLITS] AD train={len(ad_tr)} val={len(ad_va)} test={len(ad_te)} | PD train={len(pd_tr)} val={len(pd_va)} test={len(pd_te)}")
     sig = signal_check(pdp, pd_tr, "PD train")
     print(f"\n[PD SIGNAL CHECK] split={sig['split']} n_patients={sig['n_patients']} (PD test never used)")
@@ -497,6 +498,8 @@ def run(args):
             lam_scores[str(v)] = float(pp["hm"].sum() / pp["n"].sum())
         lam = min(LAM_GRID, key=lambda v: lam_scores[str(v)])
         print(f"  per-patient clock ridge lam chosen on PD val ({len(val_f)} patients): {lam}")
+        if lam in (LAM_GRID[0], LAM_GRID[-1]):
+            print(f"  [WARNING] lam sits at the edge of the registered grid, so the per-patient arm may be degenerate")
     else:
         print(f"  per-patient clock skipped: PD val has <{MIN_CELL} patients with >{m} scans")
     print(f"\n[a/k BOOTSTRAP] {args.n_refit} warm-started refits per cohort on its train split")
@@ -552,7 +555,7 @@ def run(args):
           f"(AD in-domain reference {100 * pl.AD_INDOMAIN_REF:.1f}%, reference only)")
     summary = {
         "primary_condition": PRIMARY, "primary_label": primary, "labels": labels, "conditions": cond,
-        "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_scores_val": lam_scores},
+        "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_at_edge": lam is not None and lam in (LAM_GRID[0], LAM_GRID[-1]), "lam_scores_val": lam_scores},
         "ratios": ratios, "signal": sig, "skipped": SKIPPED,
         "nulls": {"n_null": len(nulls), "real_improvement": real_imp, "p": p, "trials": nulls,
                   "improvement_range": [float(ni.min()), float(np.median(ni)), float(ni.max())] if len(ni) else None,
