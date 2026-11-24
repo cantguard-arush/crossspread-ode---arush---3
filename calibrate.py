@@ -403,7 +403,7 @@ def build_tasks(P, levels, frozen, params_sha, seed_idx_pd, stage0=False):
     common = {"spec": P["pd"], "seed_idx": seed_idx_pd, "split": P["split"], "epochs": P["_epochs"], "params_sha256": params_sha}
     cells = [("null", "none", 1.0, 0.0, "A", P["cohorts"]["null_A"])]
     for lv in levels:
-        sets = (("A", nA), ("B", nB)) if lv["name"] == P["binding_level"] else (("B", nB),)
+        sets = (("A", nA), ("B", nB)) if lv["name"] == P["binding_level"] else (("B", P["cohorts"]["check_B"]),)
         for s, n in sets:
             cells.append(("same", lv["name"], 1.0, lv["c"], s, n))
             cells.append((f"diff_{m_ex}", lv["name"], m_ex, lv["c"], s, n))
@@ -511,7 +511,7 @@ def self_test():
     from check_paste import scan
     P = json.loads((HERE / "calibration_params.json").read_text())
     P.update(status="self-test", pilot_n=40, n_ad_replicates=1,
-             cohorts={"A": 2, "B": 2, "null_A": 2, "mild_B": 2, "detect_B": 0},
+             cohorts={"A": 2, "B": 2, "null_A": 2, "mild_B": 2, "detect_B": 0, "check_B": 2},
              levels=[{"name": "strong", "c": 1.0}, {"name": "weak", "c": 0.1}], binding_level="strong")
     P["pd"] = dict(P["pd"], n_patients=70)
     P["ad"] = dict(P["ad"], n_patients=70)
