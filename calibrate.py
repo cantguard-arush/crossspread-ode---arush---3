@@ -26,9 +26,14 @@ How the choice is made:
   - Set A cohorts choose; fresh set B cohorts (new seeds) confirm. A choice is never re-made on B.
   - E floor: the 95th percentile of I_refit on no-progression cohorts (c = 0), so E is only
     computed when the refit's gain exceeds what refitting pure noise produces.
-  - Per signal level, the eligible (statistic, margin) pairs have power >= 80% (shared verdict under
-    a shared rule) and false-shared <= 5% (shared verdict under the existing a/k difference) on set A.
-    The highest power wins; ties go to the higher rate of "useful but rule differs".
+  - The choice is made at the binding signal level only. There the eligible (statistic, margin) pairs
+    have power >= 80% (shared verdict under a shared rule) and false-shared <= 5% (shared verdict under
+    the existing a/k difference) on set A. The highest power wins; ties go to the higher rate of
+    "useful but rule differs".
+  - Weaker signal levels make no choice. They are a false-positive check with the chosen statistic and
+    margin, on set B only: shared verdicts under the a/k difference and "differs" verdicts under a
+    shared rule must each stay at or below 5%. At weak signal most cohorts stop at the gate (the Nov 4
+    2% rule, unchanged), which the verdict counts show.
   - The choice is registered only if set B confirms both thresholds with at least min_confirm_n
     cohorts in each set-B cell, so a small trial run can never produce a usable margin. Otherwise the report says
     plainly that a cohort of this size cannot separate the rules.
@@ -277,7 +282,8 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
                              "false_shared_mild_B": rate(mild, stat, m, floor, tf, SH), "differs_mild_B": rate(mild, stat, m, floor, tf, DIF)})
         ok = lambda r, lo=None, hi=None: r["rate"] is not None and (lo is None or r["rate"] >= lo) and (hi is None or r["rate"] <= hi)
         crit = P["criteria"]
-        elig = [g for g in grid if ok(g["power_A"], lo=crit["power_min"]) and ok(g["false_shared_A"], hi=crit["false_shared_max"])]
+        elig = [g for g in grid if ok(g["power_A"], lo=crit["power_min"]) and ok(g["false_shared_A"], hi=crit["false_shared_max"])] \
+            if name == P["binding_level"] else []
         pick = sorted(elig, key=lambda g: (-g["power_A"]["rate"], -(g["differs_A"]["rate"] or 0.0), g["statistic"], g["margin"]))[0] if elig else None
         confirmed = bool(pick and ok(pick["power_B"], lo=crit["power_min"]) and ok(pick["false_shared_B"], hi=crit["false_shared_max"])
                          and min(pick["power_B"]["n"], pick["false_shared_B"]["n"]) >= crit["min_confirm_n"])
@@ -299,6 +305,26 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
         out_levels[name] = {"level": lv, "grid": grid, "pick": {k: pick[k] for k in ("statistic", "margin")} if pick else None,
                             "pick_rates": pick, "confirmed_on_B": confirmed, "cells": cells, "detect": detect,
                             "smallest_multiplier_detected_80": min(hit) if hit else None}
+    ok = lambda r, hi: r["rate"] is not None and r["rate"] <= hi
+    fmax = P["criteria"]["false_shared_max"]
+    labels = list(tf.VERDICTS) + ["suppressed"]
+    bpick = (out_levels.get(P["binding_level"]) or {}).get("pick")
+    checks = []
+    for name, lv in out_levels.items():
+        if name == P["binding_level"]:
+            lv["role"] = "binding: the statistic and margin are chosen here"
+            continue
+        lv["role"] = "false-positive check with the binding level's statistic and margin; no choice is made here"
+        lv["check"] = None
+        if bpick:
+            st, mg = bpick["statistic"], bpick["margin"]
+            rs = {k: by.get((sc, name, "B"), []) for k, sc in (("same", "same"), ("existing", f"diff_{m_ex}"), ("mild", f"diff_{m_mild}"))}
+            dist = lambda xs: {lab: sum(verdict_of(r, st, mg, floor, tf) == lab for r in xs) for lab in labels}
+            fs, fd = rate(rs["existing"], st, mg, floor, tf, SH), rate(rs["same"], st, mg, floor, tf, DIF)
+            lv["check"] = {"statistic": st, "margin": mg, "false_shared_B": fs, "false_differs_B": fd,
+                           "false_shared_mild_B": rate(rs["mild"], st, mg, floor, tf, SH),
+                           "verdicts_B": {k: dist(v) for k, v in rs.items()}, "passed": ok(fs, fmax) and ok(fd, fmax)}
+            checks.append(lv["check"]["passed"])
     bind = out_levels.get(P["binding_level"])
     chosen, claim = None, None
     if bind and bind["confirmed_on_B"]:
@@ -319,6 +345,7 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
             "e_floor": floor, "e_floor_rule": "max(0, 95th percentile of I_refit on no-progression cohorts, set A)",
             "frozen_ad": frozen, "levels": out_levels, "binding_level": P["binding_level"], "chosen": chosen,
             "claim": claim, "plain_result": plain, "timing": timing,
+            "false_positive_check_passed": all(checks) if checks else None,
             "verdict_rules": tf.VERDICTS}
 
 
@@ -332,10 +359,24 @@ def write_report(rep, out):
          f"- frozen AD k,a per replicate: " + ", ".join(f"({f['k']:.4f}, {f['a']:.4f})" for f in rep["frozen_ad"]),
          f"- binding level: {rep['binding_level']}; chosen: {json.dumps(rep['chosen'])}", ""]
     L += [rep["claim"] if rep["claim"] else f"**{rep['plain_result']}**", ""]
+    L += [f"False-positive check at the weaker levels: {rep['false_positive_check_passed']}", ""]
     for name, lv in rep["levels"].items():
         d = lv["level"]
         L += [f"## Level {name}: c={d['c']:.4f}, I_true={100 * d['I_true']:+.2f}%, mean |dx|/yr={d['mean_abs_dx_per_year']:.4f}, zero share={100 * d['zero_share']:.1f}%", "",
-              f"pick on set A: {json.dumps(lv['pick'])}; confirmed on set B: {lv['confirmed_on_B']}; "
+              f"role: {lv['role']}", ""]
+        if name != rep["binding_level"]:
+            ck = lv["check"]
+            if ck is None:
+                L += ["no statistic was picked at the binding level, so there is nothing to check here", ""]
+            else:
+                L += [f"with {ck['statistic']} at margin {ck['margin']}: false-shared (a/k x{rep['params']['scenarios']['existing_multiplier']:g}) "
+                      f"{pc(ck['false_shared_B'])}, false-differs (shared rule) {pc(ck['false_differs_B'])}, false-shared mild "
+                      f"{pc(ck['false_shared_mild_B'])}; passed: {ck['passed']}", "",
+                      "| scenario | " + " | ".join(ck["verdicts_B"]["same"]) + " |", "|---|" + "---|" * len(ck["verdicts_B"]["same"])]
+                L += [f"| {sc} | " + " | ".join(str(v) for v in cnt.values()) + " |" for sc, cnt in ck["verdicts_B"].items()]
+                L.append("")
+            continue
+        L += [f"pick on set A: {json.dumps(lv['pick'])}; confirmed on set B: {lv['confirmed_on_B']}; "
               f"smallest a/k multiplier detected 80%: {lv['smallest_multiplier_detected_80']}", "",
               "| stat | margin | power A | false-shared A | differs A | power B | false-shared B | differs B | false-shared mild B | differs mild B |",
               "|---|---|---|---|---|---|---|---|---|---|"]
@@ -362,7 +403,8 @@ def build_tasks(P, levels, frozen, params_sha, seed_idx_pd, stage0=False):
     common = {"spec": P["pd"], "seed_idx": seed_idx_pd, "split": P["split"], "epochs": P["_epochs"], "params_sha256": params_sha}
     cells = [("null", "none", 1.0, 0.0, "A", P["cohorts"]["null_A"])]
     for lv in levels:
-        for s, n in (("A", nA), ("B", nB)):
+        sets = (("A", nA), ("B", nB)) if lv["name"] == P["binding_level"] else (("B", nB),)
+        for s, n in sets:
             cells.append(("same", lv["name"], 1.0, lv["c"], s, n))
             cells.append((f"diff_{m_ex}", lv["name"], m_ex, lv["c"], s, n))
         cells.append((f"diff_{m_mild}", lv["name"], m_mild, lv["c"], "B", P["cohorts"]["mild_B"]))
@@ -470,7 +512,7 @@ def self_test():
     P = json.loads((HERE / "calibration_params.json").read_text())
     P.update(status="self-test", pilot_n=40, n_ad_replicates=1,
              cohorts={"A": 2, "B": 2, "null_A": 2, "mild_B": 2, "detect_B": 0},
-             levels=[{"name": "strong", "c": 1.0}], binding_level="strong")
+             levels=[{"name": "strong", "c": 1.0}, {"name": "weak", "c": 0.1}], binding_level="strong")
     P["pd"] = dict(P["pd"], n_patients=70)
     P["ad"] = dict(P["ad"], n_patients=70)
     with tempfile.TemporaryDirectory() as tmp:
@@ -487,21 +529,26 @@ def self_test():
                 assert 0.0 <= g[key]["rate"] <= 1.0, f"rate outside [0, 1]: {key}"
         assert rep["e_floor"] >= 0.0 and (rep["chosen"] is None) == (rep["plain_result"] is not None)
         assert rep["chosen"] is None, "a 2-cohort grid produced a registrable choice; min_confirm_n is not enforced"
+        weak = rep["levels"]["weak"]
+        assert weak["pick"] is None and weak["role"].startswith("false-positive check"), "a weak level made its own choice"
+        assert sum(c["n"] for k, c in weak["cells"].items() if k.endswith("|weak|A")) == 0, "a weak level ran set-A cohorts"
+        if weak["check"] is not None:
+            assert all(0.0 <= weak["check"][k]["rate"] <= 1.0 for k in ("false_shared_B", "false_differs_B", "false_shared_mild_B"))
         lines = [json.loads(x) for x in (Path(tmp) / "out" / LOG_NAME).read_text().splitlines()]
         rec = next(r for r in lines if r["key"] == "same|strong|A|0")
         frozen = [(r["k"], r["a"]) for r in lines if r["kind"] == "ad"]
         pl, tf = quiet_import()
         order, seeds, L = load_connectome(P["connectome"])
         _init(L, 1)
-        levels = [{"name": "strong", "c": 1.0}]
+        levels = [{"name": "strong", "c": 1.0}, {"name": "weak", "c": 0.1}]
         P2 = dict(P, _epochs=10, _stage0_n=2)
         task = next(t for t in build_tasks(P2, levels, frozen, rec["params_sha256"], [order.index(r) for r in seeds["PD"]]) if t["key"] == rec["key"])
         again = pd_cohort(task)
         assert again["G"] == rec["G"] and again["gate"] == rec["gate"], "a recomputed cohort differs from its stored record"
         text = (Path(tmp) / "out" / "calibration_report.md").read_text() + (Path(tmp) / "out" / REPORT_NAME).read_text()
         assert not scan(text), "id-like text in the calibration report"
-    return (f"tiny grid ran ({2 * n_cells} PD cohorts), rates valid, code hashes recorded, a cohort reproduces, "
-            f"no choice from a tiny grid, no ids in the report")
+    return (f"tiny grid ran, rates valid, code hashes recorded, a cohort reproduces, no choice from a tiny grid, "
+            f"the weak level only checks (set B, no choice), no ids in the report")
 
 
 if __name__ == "__main__":
