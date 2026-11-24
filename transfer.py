@@ -258,6 +258,44 @@ def summarize(pp):
     }
 
 
+def shared_stats(pp_clock, pp_refit, e_floor=0.0):
+    """Shared-rule statistics for clock_only vs pd_refit on the same test patients and points.
+
+    G = (H_clock_only - H_pd_refit) / H_persistence, which equals I_refit - I_clock: the share of
+    persistence error that a PD-specific k,a refit recovers beyond the frozen AD shape.
+    E = I_clock / I_refit: the share of the refit's gain over persistence that the frozen shape keeps.
+    Both use boot_idx, the same patient resamples as every arm in summarize, so the pairing is exact.
+    E is not computed when I_refit or its CI lower bound is at or below e_floor (its denominator
+    would sit near zero); G is then reported alone.
+    """
+    has = pp_clock["nr"] > 0
+    if not np.array_equal(has, pp_refit["nr"] > 0) or not np.allclose(pp_clock["hp"], pp_refit["hp"], rtol=1e-12, atol=0.0):
+        raise ValueError("shared_stats needs both arms scored on the same patients and points")
+    n_pat = int(has.sum())
+    if n_pat < MIN_CELL:
+        return {"suppressed": True, "n_patients": f"<{MIN_CELL}"}
+    hc, hr, hp = pp_clock["hm"][has], pp_refit["hm"][has], pp_clock["hp"][has]
+    q = [(1 - CI_LEVEL) / 2 * 100, (1 + CI_LEVEL) / 2 * 100]
+    ic, ir = (hp.sum() - hc.sum()) / hp.sum(), (hp.sum() - hr.sum()) / hp.sum()
+    bi = boot_idx(n_pat)
+    bp = hp[bi].sum(1)
+    bic, bir = (bp - hc[bi].sum(1)) / bp, (bp - hr[bi].sum(1)) / bp
+    ir_lo = float(np.percentile(bir, q[0]))
+    out = {
+        "n_patients": n_pat,
+        "I_clock": float(ic), "I_clock_ci": [float(v) for v in np.percentile(bic, q)],
+        "I_refit": float(ir), "I_refit_ci": [ir_lo, float(np.percentile(bir, q[1]))],
+        "G": float(ir - ic), "G_ci": [float(v) for v in np.percentile(bir - bic, q)],
+        "E_floor": e_floor,
+    }
+    if ir > e_floor and ir_lo > e_floor:
+        out.update(E=float(ic / ir), E_ci=[float(v) for v in np.percentile(bic / bir, q)], E_computed=True, E_reason=None)
+    else:
+        out.update(E=None, E_ci=None, E_computed=False,
+                   E_reason=f"I_refit {ir:.4f} (CI lower {ir_lo:.4f}) at or below the floor {e_floor}; G reported alone")
+    return out
+
+
 def laplacian(W):
     d = W.sum(axis=1)
     di = np.diag(1.0 / np.sqrt(d))
@@ -467,6 +505,20 @@ def show(name, s, label=None):
           f"[{100 * lo:+.2f}, {100 * hi:+.2f}]  r={r}{'  -> ' + label if label else ''}")
 
 
+def shared_lines(s):
+    if s.get("suppressed"):
+        return [f"suppressed (<{MIN_CELL} patients)"]
+    g0, g1 = s["G_ci"]
+    out = [f"I_clock {100 * s['I_clock']:+.2f}%, I_refit {100 * s['I_refit']:+.2f}% "
+           f"[{100 * s['I_refit_ci'][0]:+.2f}, {100 * s['I_refit_ci'][1]:+.2f}] ({s['n_patients']} patients)",
+           f"G = I_refit - I_clock = {s['G']:+.4f} [{g0:+.4f}, {g1:+.4f}]"]
+    if s["E_computed"]:
+        out.append(f"E = I_clock / I_refit = {s['E']:.4f} [{s['E_ci'][0]:.4f}, {s['E_ci'][1]:.4f}]")
+    else:
+        out.append(f"E not computed: {s['E_reason']}")
+    return out
+
+
 def write_summary(summary, results_dir):
     results_dir.mkdir(parents=True, exist_ok=True)
     (results_dir / "summary.json").write_text(json.dumps(summary, indent=1))
@@ -487,6 +539,8 @@ def write_summary(summary, results_dir):
     lines += ["", "## Shuffled-connectome nulls (each with its own AD k,a refit)", "",
               f"- n_null: {nl['n_null']}, real improvement: {100 * nl['real_improvement']:+.2f}%, empirical p: {nl['p']}",
               f"- null improvement min/median/max: {nl['improvement_range']}", f"- mean strength correlation: {nl['mean_strength_corr']}"]
+    lines += ["", "## Shared-rule statistics (clock_only vs pd_refit, PD test; reported only, no verdict registered)", ""]
+    lines += [f"- {v}" for v in shared_lines(summary["shared"])]
     lines += ["", "## PD signal check", "", f"- {json.dumps(summary['signal'])}", "", "## Skipped", ""] + [f"- {key}: {val}" for key, val in SKIPPED.items()]
     (results_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
@@ -536,8 +590,11 @@ def run(args):
     ka = (adf["k"], adf["a"])
     cond = {"persistence": None}
     cond["zero_shot"] = summarize(per_patient(evaluate(test, L, *ka), len(test)))
-    cond["clock_only"] = summarize(per_patient(evaluate(test, L, *ka, clk["c"]), len(test)))
-    cond["pd_refit"] = summarize(per_patient(evaluate(test, L, pdf["k"], pdf["a"]), len(test)))
+    pp_clock = per_patient(evaluate(test, L, *ka, clk["c"]), len(test))
+    pp_refit = per_patient(evaluate(test, L, pdf["k"], pdf["a"]), len(test))
+    cond["clock_only"] = summarize(pp_clock)
+    cond["pd_refit"] = summarize(pp_refit)
+    shared = shared_stats(pp_clock, pp_refit)
     cond["zero_shot_all_pd"] = summarize(per_patient(evaluate(pdp, L, *ka), len(pdp)))
     test_f = [p for p in test if len(p["times"]) > m]
     if lam is not None and len(test_f) >= MIN_CELL:
@@ -575,6 +632,9 @@ def run(args):
     print(f"  {'condition':<30} {'n_pat':>5} {'n_pts':>6} {'Huber':>10} {'vs pers':>9}  95% CI  r(change) [95% CI]")
     for name, s in cond.items():
         show(name, s, labels.get(name))
+    print("\n[SHARED-RULE STATISTICS -- clock_only vs pd_refit on PD test, same resamples; reported only, no verdict registered]")
+    for v in shared_lines(shared):
+        print(f"  {v}")
     primary = labels.get(PRIMARY, "none")
     if not base.get("suppressed"):
         pl.check_beats_persistence_margin(base["huber_model"], base["huber_persistence"], pl.PD_MARGIN_FRAC, "clock-only", "AD->PD transfer")
@@ -583,7 +643,7 @@ def run(args):
     summary = {
         "primary_condition": PRIMARY, "primary_label": primary, "labels": labels, "conditions": cond,
         "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_at_edge": lam is not None and lam in (LAM_GRID[0], LAM_GRID[-1]), "lam_scores_val": lam_scores},
-        "ratios": ratios, "signal": sig, "skipped": SKIPPED,
+        "ratios": ratios, "signal": sig, "skipped": SKIPPED, "shared": shared,
         "nulls": {"n_null": len(nulls), "real_improvement": real_imp, "p": p, "trials": nulls,
                   "improvement_range": [float(ni.min()), float(np.median(ni)), float(ni.max())] if len(ni) else None,
                   "mean_strength_corr": float(np.mean([v["strength_corr"] for v in nulls])) if nulls else None},
