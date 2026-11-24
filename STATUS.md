@@ -11,7 +11,7 @@ Updated every session. Synthetic work only unless a line says otherwise; real-da
 - Shared-rule criterion (amendment of Nov 23, addendum-2 item 9):
   - G and E on PD test from the same resamples as every arm (`e8a1ae6`).
   - Verdict categories in order: signal, gate (none / partial / transfer), shared-rule interval; `--calibration` option, off by default (`dbd5ac7`).
-  - `calibrate.py` and placeholder `calibration_params.json` (`30897ba`).
+  - `calibrate.py` and placeholder `calibration_params.json` (`30897ba`). The margin is chosen at the strong level only; the two weak levels (true gain about 2% and 6%) are a false-positive check with the chosen margin, set B only (`2216811`). The 2% gate is unchanged.
   - Registration: the rule file records the gate rule, verdicts, shared-rule settings and calibration hashes. Real-data registration refuses without a final, non-stale calibration that chose a margin, and without a signal criterion.
 - Confirmed: `patient_split` slices one seeded permutation, so the 40% train set of 40/20/40 is the first part of the 70% train set of 70/15/15.
 
