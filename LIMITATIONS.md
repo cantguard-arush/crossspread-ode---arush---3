@@ -13,7 +13,12 @@ Offline benchmark on retrospective data. Nothing here is a diagnostic or a predi
 
 ## What "transfer" means
 
-- The success rule compares a frozen AD spreading shape plus one PD speed against persistence. A synthetic disease that follows a different rule (k 0.50, a 1.00 against AD k 0.80, a 0.70) also returns "transfer" under this rule. The rule does not show the two diseases share a rule. The refit-ceiling gap and the a/k comparison are the readouts that separate them.
+- The Nov 4 success rule, now called the gate, compares a frozen AD spreading shape plus one PD speed against persistence. A synthetic disease that follows a different rule (k 0.50, a 1.00 against AD k 0.80, a 0.70, an a/k difference of x2.29) also passes it. Passing the gate shows the frozen model forecasts PD at all, not that the two diseases share a rule.
+- A shared-rule criterion sits on top of the gate (amendment of Nov 23). It compares the frozen AD shape with PD's own refit of k and a on PD test, through G = I_refit - I_clock or E = I_clock / I_refit; a calibration study chooses which one decides, its margin and the floor below which E is not computed.
+- "Shared rule supported" means only this: no shape difference as large as a/k x2.29 was found, at the error rate the calibration measured. It does not mean the biology is identical. The calibration report also states the smallest a/k difference the test detects 80% of the time; smaller differences can go unseen.
+- The calibration simulates cohorts that follow FKPP exactly, with assumed counts, gaps, noise and speeds. Real data follow neither rule exactly, and a PD refit can win by absorbing a misfit both diseases share. Its error rates hold for the simulated world, not as guarantees on real data.
+- At PPMI size the criterion may not separate the rules at all. The calibration then says so before any PD test result exists, and the honest outcome is "inconclusive (interval)" at best.
+- The margin set from placeholder parameters is provisional. The registered margin comes from a final calibration on train-only descriptors after the code freeze.
 - The bootstrap confidence interval resamples PD test patients only, with k, a and c held fixed. It is conditional on the fits and on one seed-42 split.
 - The per-patient speed arm restarts its forecast from the second scan and is compared with that scan carried forward. The primary arm still starts from the first scan.
 
