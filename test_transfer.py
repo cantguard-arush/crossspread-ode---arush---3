@@ -155,9 +155,9 @@ def test_prep_manifests():
             p = tmp / name
             pd.DataFrame({"patient_id": ["z"], "time_years": [0.0]}).to_csv(p, index=False)
             prep_oasis.write_manifest(p, "prep_ppmi.py", {"covariates": covs, "icv": icv}, [src])
-        args = Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1)
-        old_dir = pl.REAL_DIR
-        pl.REAL_DIR = tmp
+        args = Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1, calibration=stub_calibration(tmp))
+        old_dir, old_sig = pl.REAL_DIR, tf.SIGNAL_CRITERION
+        pl.REAL_DIR, tf.SIGNAL_CRITERION = tmp, {"stub": "test only"}
         try:
             reg = tmp / "prereg.json"
             spec = tf.prereg_spec(args)
@@ -171,8 +171,131 @@ def test_prep_manifests():
             prep_oasis.write_manifest(tmp / tf.PPMI_PD_NAME, "prep_ppmi.py", {"covariates": ["age_at_scan", "sex", "icv"], "icv": True}, [src])
             assert quiet(tf.write_prereg, tf.prereg_spec(args), tmp / "icv.json") == 1, "an --icv build was registrable"
         finally:
-            pl.REAL_DIR = old_dir
+            pl.REAL_DIR, tf.SIGNAL_CRITERION = old_dir, old_sig
     return "manifest hashes match the files; rule file records covariates and icv; refuses missing manifest, changed convention and --icv"
+
+
+def stub_calibration(tmp, **change):
+    """A final calibration report that chose G at margin 0.03, with the current code hashes (test only)."""
+    rep = dict({"status": "final", "chosen": {"statistic": "G", "margin": 0.03}, "e_floor": 0.01, "params_sha256": "p" * 64,
+                "code_sha256": tf.code_sha256(), "claim": "stub claim", "plain_result": None}, **change)
+    path = Path(tmp) / "calibration_report.json"
+    path.write_text(json.dumps(rep))
+    return path
+
+
+def test_shared_stats():
+    rng = np.random.RandomState(7)
+    n = 40
+    hp = rng.uniform(1.0, 2.0, n)
+    pp_c = {key: rng.uniform(0.5, 1.0, n) for key in tf.STATS}
+    pp_c.update(hp=hp, hm=hp * rng.uniform(0.2, 0.5, n), nr=np.full(n, 3.0), n=np.full(n, 246.0))
+    pp_r = dict(pp_c, hm=hp * rng.uniform(0.1, 0.4, n))
+    s = tf.shared_stats(pp_c, pp_r)
+    ic = (hp.sum() - pp_c["hm"].sum()) / hp.sum()
+    ir = (hp.sum() - pp_r["hm"].sum()) / hp.sum()
+    g_def = (pp_c["hm"].sum() / pp_c["n"].sum() - pp_r["hm"].sum() / pp_r["n"].sum()) / (hp.sum() / pp_c["n"].sum())
+    assert abs(s["G"] - g_def) < 1e-12 and abs(s["G"] - (ir - ic)) < 1e-12, "G is not (H_clock - H_refit) / H_persistence = I_refit - I_clock"
+    assert abs(s["E"] - ic / ir) < 1e-12, "E is not I_clock / I_refit"
+    sc, sr = tf.summarize(pp_c), tf.summarize(pp_r)
+    assert s["I_clock"] == sc["improvement"] and s["I_clock_ci"] == sc["improvement_ci"], "I_clock resamples differ from summarize"
+    assert s["I_refit"] == sr["improvement"] and s["I_refit_ci"] == sr["improvement_ci"], "I_refit resamples differ from summarize"
+    f = tf.shared_stats(pp_c, pp_r, e_floor=s["I_refit_ci"][0] + 1e-9)
+    assert not f["E_computed"] and f["E"] is None and f["G"] == s["G"], "E computed at its floor, or G changed"
+    try:
+        tf.shared_stats(pp_c, dict(pp_r, hp=hp * 1.01))
+        raise AssertionError("mismatched persistence error accepted")
+    except ValueError:
+        pass
+    few = {key: val[:5] for key, val in pp_c.items()}
+    assert tf.shared_stats(few, few).get("suppressed"), "a cell under MIN_CELL was not suppressed"
+    return (f"G = I_refit - I_clock = {s['G']:+.4f} [{s['G_ci'][0]:+.4f}, {s['G_ci'][1]:+.4f}], E = {s['E']:.4f}; "
+            f"same resamples as summarize; E withheld at its floor; mismatched arms refused; <{tf.MIN_CELL} suppressed")
+
+
+def test_verdict():
+    s = lambda g, e=None: {"G_ci": list(g), "E_ci": None if e is None else list(e), "E_computed": e is not None}
+    v = tf.verdict
+    cases = [
+        (v("transfer", s((0.0, 0.01)), signal_ok=False, stat="G", margin=0.03), "inconclusive (signal)"),
+        (v("none", s((0.0, 0.01)), signal_ok=False, stat="G", margin=0.03), "inconclusive (signal)"),
+        (v("none", s((0.0, 0.01)), stat="G", margin=0.03), "no transfer"),
+        (v("partial", s((0.0, 0.01)), stat="G", margin=0.03), "partial transfer"),
+        (v("partial", s((0.10, 0.20)), stat="G", margin=0.03), "partial transfer"),
+        (v("transfer", s((0.0, 0.01))), tf.NOT_REGISTERED),
+        (v("transfer", s((-0.01, 0.029)), stat="G", margin=0.03), "shared rule supported"),
+        (v("transfer", s((-0.01, 0.03)), stat="G", margin=0.03), "inconclusive (interval)"),
+        (v("transfer", s((0.031, 0.09)), stat="G", margin=0.03), "useful but rule differs"),
+        (v("transfer", s((0.03, 0.09)), stat="G", margin=0.03), "inconclusive (interval)"),
+        (v("transfer", s((0.01, 0.05)), stat="G", margin=0.03), "inconclusive (interval)"),
+        (v("transfer", s((0, 0), (0.91, 1.02)), stat="E", margin=0.90), "shared rule supported"),
+        (v("transfer", s((0, 0), (0.90, 1.02)), stat="E", margin=0.90), "inconclusive (interval)"),
+        (v("transfer", s((0, 0), (0.70, 0.89)), stat="E", margin=0.90), "useful but rule differs"),
+        (v("transfer", s((0, 0), (0.85, 0.95)), stat="E", margin=0.90), "inconclusive (interval)"),
+        (v("transfer", s((-0.01, 0.0)), stat="E", margin=0.90), "inconclusive (interval)"),
+        (v("transfer", {"suppressed": True}, stat="G", margin=0.03), "inconclusive (interval)"),
+    ]
+    bad = [(i, got, want) for i, (got, want) in enumerate(cases) if got != want]
+    assert not bad, f"verdict mismatches: {bad}"
+    for args in (("weird", s((0, 0))), ("transfer", s((0, 0)), None, "H", 0.1)):
+        try:
+            v(*args)
+            raise AssertionError(f"accepted {args}")
+        except ValueError:
+            pass
+    assert tf.load_calibration(None) is None
+    with tempfile.TemporaryDirectory() as tmp:
+        c = tf.load_calibration(stub_calibration(tmp))
+        assert (c["statistic"], c["margin"], c["e_floor"]) == ("G", 0.03, 0.01)
+        assert tf.load_calibration(stub_calibration(tmp, chosen=None))["statistic"] is None
+    return (f"{len(cases)} cases: signal first, none -> no transfer, partial -> partial transfer, ties -> inconclusive, "
+            f"both directions for G and E, E withheld -> inconclusive, unknown labels refused")
+
+
+def test_registration_requirements():
+    import pandas as pd
+    import prep_oasis
+    syn = tf.prereg_spec(Namespace(ad_source="synthetic", pd_source="synthetic", n_null=1, n_refit=1))
+    assert tf.registration_problems(syn) == [] and syn["shared_rule"] is None and syn["signal_criterion"] is None
+    assert "gate_rule" in syn and "rule" not in syn and syn["verdicts"] == tf.VERDICTS
+    old_dir, old_sig = pl.REAL_DIR, tf.SIGNAL_CRITERION
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src = tmp / "in.csv"
+        src.write_text("a,b\n1,2\n")
+        for name, script in (("Ad_atrophy_ADNI.csv", "prep_adni.py"), (tf.PPMI_PD_NAME, "prep_ppmi.py")):
+            pd.DataFrame({"patient_id": ["x"], "time_years": [0.0]}).to_csv(tmp / name, index=False)
+            prep_oasis.write_manifest(tmp / name, script, {"covariates": ["age_at_scan", "sex"], "icv": False}, [src])
+        cal = stub_calibration(tmp)
+        pl.REAL_DIR = tmp
+        try:
+            args = lambda path=cal: Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1, calibration=path)
+            probs = lambda: tf.registration_problems(tf.prereg_spec(args()))
+            assert tf.registration_problems(tf.prereg_spec(args(None))) == ["no calibration report given (--calibration)", "no signal criterion registered yet"]
+            assert probs() == ["no signal criterion registered yet"], probs()
+            for change, want in ((dict(status="placeholder"), "is 'placeholder', not 'final'"),
+                                 (dict(code_sha256=dict(tf.code_sha256(), **{"transfer.py": "0" * 64})), "calibration is stale"),
+                                 (dict(chosen=None, plain_result="cannot separate"), "chose no statistic and margin")):
+                stub_calibration(tmp, **change)
+                assert any(want in p for p in probs()), f"not refused: {want}"
+            stub_calibration(tmp)
+            spec = tf.prereg_spec(args())
+            assert (spec["shared_rule"]["statistic"], spec["shared_rule"]["margin"], spec["shared_rule"]["e_floor"]) == ("G", 0.03, 0.01)
+            reg = tmp / "prereg.json"
+            assert quiet(tf.write_prereg, spec, reg) == 1 and not reg.exists(), "registered without a signal criterion"
+            tf.SIGNAL_CRITERION = {"stub": "test only"}
+            spec = tf.prereg_spec(args())
+            assert quiet(tf.write_prereg, spec, reg) == 0 and quiet(tf.gate, spec, reg), "a complete real spec was refused"
+            stub_calibration(tmp, e_floor=0.02)
+            assert "shared_rule" in tf.mismatched_keys(tf.prereg_spec(args()), json.loads(reg.read_text()))
+            assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "gate passed after the calibration report changed"
+            stub_calibration(tmp)
+            tf.SIGNAL_CRITERION = old_sig
+            assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "gate passed with the signal criterion removed"
+        finally:
+            pl.REAL_DIR, tf.SIGNAL_CRITERION = old_dir, old_sig
+    return ("synthetic needs no calibration; real refuses without a report, a final status, a chosen margin, current code "
+            "and a signal criterion; a changed report fails the gate")
 
 
 def test_classify():
@@ -196,14 +319,17 @@ def test_gate():
         assert reg["margin_frac"] == 0.02 and reg["primary_condition"] == "clock_only"
         assert reg["ad_indomain_reference"] == {"value": 0.035, "note": "reference only, not a threshold"}
         assert "clinical" not in reg and reg["split_fractions"] == {"ad": [0.7, 0.15], "pd": [0.7, 0.15]}
-        for key, val in (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot"), ("split_fractions", {"ad": [0.7, 0.15], "pd": [0.4, 0.2]}), ("pd_max_years", 3.0)):
+        changes = (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot"), ("split_fractions", {"ad": [0.7, 0.15], "pd": [0.4, 0.2]}),
+                   ("pd_max_years", 3.0), ("gate_rule", {"transfer": "any gain"}), ("verdicts", {}), ("verdict_order", "gate first"),
+                   ("shared_rule", {"statistic": "G", "margin": 0.5}), ("signal_criterion", "any"))
+        for key, val in changes:
             bad = dict(reg, **{key: val})
             p.write_text(json.dumps(bad))
             assert not quiet(tf.gate, spec, p), f"gate passed with changed {key}"
         before = p.read_text()
         assert quiet(tf.write_prereg, spec, p) == 1 and p.read_text() == before, "prereg.json overwritten"
     assert reg["pd_max_years"] is None and reg["prep_manifests"] is None, "synthetic spec should record no max years and no manifests"
-    return "refuses missing, refuses 6 single-field changes, never overwrites, accepts match"
+    return f"refuses missing, refuses {len(changes)} single-field changes, never overwrites, accepts match"
 
 
 def test_r_change():
@@ -246,7 +372,7 @@ def test_check_paste():
 def test_self_tests():
     env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE")
     out = []
-    for script in ("transfer.py", "prep_ppmi.py"):
+    for script in ("transfer.py", "prep_ppmi.py", "calibrate.py"):
         r = subprocess.run([sys.executable, script, "--self-test"], cwd=HERE, capture_output=True, text=True, env=env)
         assert r.returncode == 0, f"{script} --self-test failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
         out.append(script)
@@ -322,7 +448,8 @@ def test_default_run_identical():
             f"conservation sums below 1e-12 compared as 0)")
 
 
-TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
+TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_shared_stats, test_verdict, test_registration_requirements,
+         test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":

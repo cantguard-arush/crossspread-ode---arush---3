@@ -55,7 +55,6 @@ import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-CODE_FILES = ("transfer.py", "pipeline.py", "calibrate.py")
 REPORT_NAME = "calibration_report.json"
 LOG_NAME = "cohorts.jsonl"
 SELF_TEST = False
@@ -75,7 +74,7 @@ def file_sha256_lf(path):
 
 
 def code_hashes():
-    return {name: file_sha256_lf(HERE / name) for name in CODE_FILES}
+    return quiet_import()[1].code_sha256()
 
 
 def seed_of(*parts):

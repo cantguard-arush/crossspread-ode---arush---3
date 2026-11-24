@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -68,6 +69,8 @@ VERDICTS = {
     "inconclusive (interval)": "gate label transfer, and the interval touches or straddles the margin, or E is withheld at its floor",
 }
 NOT_REGISTERED = "transfer (shared-rule criterion not registered)"
+SIGNAL_CRITERION = None
+CALIBRATED_CODE = ("transfer.py", "pipeline.py", "calibrate.py")
 SKIPPED = {
     "euclidean_kernel_null": "skipped: no region centroids in config",
     "spin_test": "skipped: no region surface coordinates in config",
@@ -455,11 +458,73 @@ def manifest_record(source):
     return {"options": m["options"], "output_sha256": m["output_sha256"], "inputs": m["inputs"]}
 
 
+def file_sha256_lf(path):
+    return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def code_sha256():
+    """LF-normalised SHA-256 of the files whose behaviour the calibration depends on."""
+    here = Path(__file__).resolve().parent
+    return {name: file_sha256_lf(here / name) for name in CALIBRATED_CODE}
+
+
+def shared_rule_spec(args):
+    """The registered shared-rule settings, taken from the calibration report given by --calibration."""
+    cal = load_calibration(getattr(args, "calibration", None))
+    if cal is None:
+        return None
+    rep = cal["report"]
+    return {"statistic": cal["statistic"], "margin": cal["margin"], "e_floor": cal["e_floor"],
+            "calibration_report_sha256": file_sha256_lf(cal["path"]), "calibration_params_sha256": rep.get("params_sha256"),
+            "calibration_code_sha256": rep.get("code_sha256"), "calibration_status": rep.get("status"),
+            "claim": rep.get("claim"), "plain_result": rep.get("plain_result")}
+
+
+def registration_problems(spec):
+    """Every reason this spec cannot be registered or evaluated; an empty list means it can.
+
+    Real-data registration also needs a final, non-stale calibration report that chose a statistic
+    and margin, and a registered signal criterion. Synthetic runs need neither, so the synthetic
+    tests and controls can run with a provisional report or none.
+    """
+    probs = []
+    if pl.PD_MARGIN_FRAC is None:
+        probs.append("PD_MARGIN_FRAC is None")
+    for who, rec in (spec.get("prep_manifests") or {}).items():
+        if rec is not None and rec.get("missing"):
+            probs.append(f"no prep manifest for the {who} cohort. Re-run its prep script so it writes one")
+        elif rec is not None and rec["options"].get("icv"):
+            probs.append(f"the {who} cohort was built with --icv, which is not part of the registered design")
+    if spec.get("ad_source") != "synthetic" or spec.get("pd_source") != "synthetic":
+        sr = spec.get("shared_rule")
+        if sr is None:
+            probs.append("no calibration report given (--calibration)")
+        else:
+            if sr["statistic"] is None or sr["margin"] is None:
+                probs.append("the calibration report chose no statistic and margin: " + str(sr.get("plain_result")))
+            if sr["calibration_status"] != "final":
+                probs.append(f"the calibration report is '{sr['calibration_status']}', not 'final'")
+            if sr["calibration_code_sha256"] != code_sha256():
+                probs.append("the calibration is stale: transfer.py, pipeline.py or calibrate.py changed after it ran")
+        if spec.get("signal_criterion") is None:
+            probs.append("no signal criterion registered yet")
+    return probs
+
+
+def mismatched_keys(spec, old):
+    want = json.loads(json.dumps(spec))
+    return [key for key in want if old.get(key) != want[key]]
+
+
 def prereg_spec(args):
     spec = {
         "margin_frac": pl.PD_MARGIN_FRAC,
-        "rule": RULE,
-        "rule_thresholds": {"transfer_min_improvement": pl.PD_MARGIN_FRAC, "ci_lower_must_exceed": 0.0},
+        "gate_rule": RULE,
+        "gate_thresholds": {"transfer_min_improvement": pl.PD_MARGIN_FRAC, "ci_lower_must_exceed": 0.0},
+        "verdicts": VERDICTS,
+        "verdict_order": "signal check, then the gate categories, then (gate transfer only) the shared-rule interval",
+        "shared_rule": shared_rule_spec(args),
+        "signal_criterion": SIGNAL_CRITERION,
         "ad_indomain_reference": {"value": pl.AD_INDOMAIN_REF, "note": "reference only, not a threshold"},
         "primary_metric": "t>0 Huber improvement over persistence, paired patient bootstrap, percentile CI",
         "primary_condition": PRIMARY,
@@ -487,16 +552,11 @@ def prereg_spec(args):
 
 
 def write_prereg(spec, path):
-    if pl.PD_MARGIN_FRAC is None:
-        print("[PREREG] STOP: PD_MARGIN_FRAC is None")
+    probs = registration_problems(spec)
+    if probs:
+        for p in probs:
+            print(f"[PREREG] STOP: {p}")
         return 1
-    for who, rec in (spec.get("prep_manifests") or {}).items():
-        if rec is not None and rec.get("missing"):
-            print(f"[PREREG] STOP: no prep manifest for the {who} cohort. Re-run its prep script so it writes one.")
-            return 1
-        if rec is not None and rec["options"].get("icv"):
-            print(f"[PREREG] STOP: the {who} cohort was built with --icv, which is not part of the registered design.")
-            return 1
     if path.exists():
         old = json.loads(path.read_text())
         if {key: old.get(key) for key in spec} == json.loads(json.dumps(spec)):
@@ -519,10 +579,13 @@ def gate(spec, path):
         print(f"[PREREG GATE] STOP: {path} missing. Run with --write-prereg first; test evaluation refused")
         return False
     old = json.loads(path.read_text())
-    want = json.loads(json.dumps(spec))
-    bad = [key for key in want if old.get(key) != want[key]]
+    bad = mismatched_keys(spec, old)
     if bad:
         print(f"[PREREG GATE] STOP: prereg.json does not match the code/flags on: {', '.join(bad)}. Test evaluation refused")
+        return False
+    probs = registration_problems(spec)
+    if probs:
+        print(f"[PREREG GATE] STOP: {'; '.join(probs)}. Test evaluation refused")
         return False
     head, _ = git_info()
     print(f"[PREREG GATE] OK: matches {path.name} (registered at git {str(old.get('git_head'))[:10]}, now {head[:10]})")
@@ -613,6 +676,10 @@ def run(args):
         return 1
     cal = load_calibration(getattr(args, "calibration", None))
     stat, margin = (cal["statistic"], cal["margin"]) if cal else (None, None)
+    if cal:
+        stale = cal["report"].get("code_sha256") != code_sha256()
+        print(f"\n[CALIBRATION] {Path(cal['path']).name}: status {cal['report'].get('status')}, statistic {stat}, margin {margin}, "
+              f"E floor {cal['e_floor']}{'; STALE: code changed after this calibration ran' if stale else ''}")
     gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source, getattr(args, "pd_max_years", None))
     ad_tr, ad_va, ad_te = pl.patient_split(len(ad), fractions=SPLIT_FRACTIONS["ad"])
     pd_tr, pd_va, pd_te = pl.patient_split(len(pdp), fractions=SPLIT_FRACTIONS["pd"])
@@ -704,10 +771,13 @@ def run(args):
     print(f"\n[PRE-REGISTERED VERDICT] primary={PRIMARY}: gate {primary.upper()} -> {final.upper()} "
           f"(AD in-domain reference {100 * pl.AD_INDOMAIN_REF:.1f}%, reference only)")
     print(f"  meaning: {VERDICTS.get(final, 'gate passed; rule identity is not assessed without a registered criterion')}")
+    claim = cal["report"].get("claim") if cal and final == "shared rule supported" else None
+    if claim:
+        print(f"  claim: {claim}")
     summary = {
         "primary_condition": PRIMARY, "primary_label": primary, "gate_label": primary, "verdict": final,
         "shared_rule": {"statistic": stat, "margin": margin, "e_floor": shared.get("E_floor"), "signal_ok": None,
-                        "calibration": cal["path"] if cal else None},
+                        "calibration": Path(cal["path"]).name if cal else None, "claim": claim},
         "labels": labels, "conditions": cond,
         "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_at_edge": lam is not None and lam in (LAM_GRID[0], LAM_GRID[-1]), "lam_scores_val": lam_scores},
         "ratios": ratios, "signal": sig, "skipped": SKIPPED, "shared": shared,
