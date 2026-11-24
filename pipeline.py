@@ -1723,9 +1723,14 @@ if __name__ == "__main__":
     parser.add_argument("--write-prereg", action="store_true")
     parser.add_argument("--pd-max-years", type=float, default=None)
     parser.add_argument("--results-dir", default=None)
+    parser.add_argument("--calibration", default=None,
+                        help="transfer mode only: calibration_report.json from calibrate.py, which sets the "
+                             "shared-rule statistic, margin and E floor (off by default: no shared-rule verdict)")
     args = parser.parse_args()
     if args.pd_max_years is not None and (args.mode != "transfer" or args.pd_max_years < 0):
         parser.error("--pd-max-years needs --mode transfer and a value of 0 or more")
+    if args.calibration is not None and args.mode != "transfer":
+        parser.error("--calibration needs --mode transfer")
     if args.mode == "transfer":
         if args.ad_source is None or args.pd_source is None:
             parser.error("--mode transfer requires --ad-source and --pd-source (no defaults)")

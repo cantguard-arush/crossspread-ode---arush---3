@@ -59,6 +59,15 @@ CLINICAL_SPEC = {
     "bootstrap_b": 2000,
     "cross_fit_folds": 5,
 }
+VERDICTS = {
+    "inconclusive (signal)": "the signal check fails; checked first, so it overrides the gate",
+    "no transfer": "gate label none",
+    "partial transfer": "gate label partial; G and E are reported descriptively, no shared-rule verdict",
+    "shared rule supported": "gate label transfer, and the shared-rule interval lies entirely on the shared side of the margin",
+    "useful but rule differs": "gate label transfer, and the shared-rule interval lies entirely on the refit-is-better side",
+    "inconclusive (interval)": "gate label transfer, and the interval touches or straddles the margin, or E is withheld at its floor",
+}
+NOT_REGISTERED = "transfer (shared-rule criterion not registered)"
 SKIPPED = {
     "euclidean_kernel_null": "skipped: no region centroids in config",
     "spin_test": "skipped: no region surface coordinates in config",
@@ -296,6 +305,52 @@ def shared_stats(pp_clock, pp_refit, e_floor=0.0):
     return out
 
 
+def verdict(gate_label, shared, signal_ok=None, stat=None, margin=None):
+    """Final label. Order: signal check, then the Nov 4 gate categories, then the shared-rule interval.
+
+    signal_ok None means no signal criterion is registered yet; False makes the result inconclusive
+    whatever the gate says. Only a gate label of "transfer" reaches the shared-rule interval. A bound
+    exactly at the margin counts as touching it, so the result is then inconclusive (interval).
+    """
+    if signal_ok is False:
+        return "inconclusive (signal)"
+    if gate_label == "none":
+        return "no transfer"
+    if gate_label == "partial":
+        return "partial transfer"
+    if gate_label != "transfer":
+        raise ValueError(f"unknown gate label {gate_label!r}")
+    if stat is None or margin is None:
+        return NOT_REGISTERED
+    if shared.get("suppressed"):
+        return "inconclusive (interval)"
+    if stat == "G":
+        lo, hi = shared["G_ci"]
+        shared_side, differs_side = hi < margin, lo > margin
+    elif stat == "E":
+        if not shared["E_computed"]:
+            return "inconclusive (interval)"
+        lo, hi = shared["E_ci"]
+        shared_side, differs_side = lo > margin, hi < margin
+    else:
+        raise ValueError(f"unknown shared-rule statistic {stat!r}")
+    if shared_side:
+        return "shared rule supported"
+    if differs_side:
+        return "useful but rule differs"
+    return "inconclusive (interval)"
+
+
+def load_calibration(path):
+    """The shared-rule settings chosen by calibrate.py: statistic, margin and E floor (None when unset)."""
+    if path is None:
+        return None
+    rep = json.loads(Path(path).read_text())
+    chosen = rep.get("chosen") or {}
+    return {"path": str(path), "statistic": chosen.get("statistic"), "margin": chosen.get("margin"),
+            "e_floor": rep.get("e_floor", 0.0), "report": rep}
+
+
 def laplacian(W):
     d = W.sum(axis=1)
     di = np.diag(1.0 / np.sqrt(d))
@@ -522,7 +577,8 @@ def shared_lines(s):
 def write_summary(summary, results_dir):
     results_dir.mkdir(parents=True, exist_ok=True)
     (results_dir / "summary.json").write_text(json.dumps(summary, indent=1))
-    lines = ["# CrossSpread-ODE transfer summary", "", f"Primary ({PRIMARY}): **{summary['primary_label']}**", "",
+    lines = ["# CrossSpread-ODE transfer summary", "", f"Primary ({PRIMARY}) gate: **{summary['primary_label']}**", "",
+             f"Verdict: **{summary['verdict']}**", "",
              "| condition | n patients | n points | Huber | vs persistence | 95% CI | r(change) | 95% CI | label |",
              "|---|---|---|---|---|---|---|---|---|"]
     for name, s in summary["conditions"].items():
@@ -539,7 +595,9 @@ def write_summary(summary, results_dir):
     lines += ["", "## Shuffled-connectome nulls (each with its own AD k,a refit)", "",
               f"- n_null: {nl['n_null']}, real improvement: {100 * nl['real_improvement']:+.2f}%, empirical p: {nl['p']}",
               f"- null improvement min/median/max: {nl['improvement_range']}", f"- mean strength correlation: {nl['mean_strength_corr']}"]
-    lines += ["", "## Shared-rule statistics (clock_only vs pd_refit, PD test; reported only, no verdict registered)", ""]
+    sr = summary["shared_rule"]
+    lines += ["", "## Shared-rule statistics (clock_only vs pd_refit, PD test, same resamples as every arm)", "",
+              f"- criterion: {'statistic ' + str(sr['statistic']) + ', margin ' + str(sr['margin']) if sr['statistic'] is not None else 'not registered'}"]
     lines += [f"- {v}" for v in shared_lines(summary["shared"])]
     lines += ["", "## PD signal check", "", f"- {json.dumps(summary['signal'])}", "", "## Skipped", ""] + [f"- {key}: {val}" for key, val in SKIPPED.items()]
     (results_dir / "summary.md").write_text("\n".join(lines) + "\n")
@@ -553,6 +611,8 @@ def run(args):
         return write_prereg(spec, path)
     if not gate(spec, path):
         return 1
+    cal = load_calibration(getattr(args, "calibration", None))
+    stat, margin = (cal["statistic"], cal["margin"]) if cal else (None, None)
     gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source, getattr(args, "pd_max_years", None))
     ad_tr, ad_va, ad_te = pl.patient_split(len(ad), fractions=SPLIT_FRACTIONS["ad"])
     pd_tr, pd_va, pd_te = pl.patient_split(len(pdp), fractions=SPLIT_FRACTIONS["pd"])
@@ -594,7 +654,7 @@ def run(args):
     pp_refit = per_patient(evaluate(test, L, pdf["k"], pdf["a"]), len(test))
     cond["clock_only"] = summarize(pp_clock)
     cond["pd_refit"] = summarize(pp_refit)
-    shared = shared_stats(pp_clock, pp_refit)
+    shared = shared_stats(pp_clock, pp_refit, e_floor=cal["e_floor"] if cal else 0.0)
     cond["zero_shot_all_pd"] = summarize(per_patient(evaluate(pdp, L, *ka), len(pdp)))
     test_f = [p for p in test if len(p["times"]) > m]
     if lam is not None and len(test_f) >= MIN_CELL:
@@ -632,16 +692,23 @@ def run(args):
     print(f"  {'condition':<30} {'n_pat':>5} {'n_pts':>6} {'Huber':>10} {'vs pers':>9}  95% CI  r(change) [95% CI]")
     for name, s in cond.items():
         show(name, s, labels.get(name))
-    print("\n[SHARED-RULE STATISTICS -- clock_only vs pd_refit on PD test, same resamples; reported only, no verdict registered]")
+    crit = f"statistic {stat}, margin {margin}" if stat is not None and margin is not None else "no shared-rule criterion registered"
+    print(f"\n[SHARED-RULE STATISTICS -- clock_only vs pd_refit on PD test, same resamples; {crit}]")
     for v in shared_lines(shared):
         print(f"  {v}")
     primary = labels.get(PRIMARY, "none")
     if not base.get("suppressed"):
         pl.check_beats_persistence_margin(base["huber_model"], base["huber_persistence"], pl.PD_MARGIN_FRAC, "clock-only", "AD->PD transfer")
-    print(f"\n[PRE-REGISTERED VERDICT] primary={PRIMARY}: {primary.upper()} "
+    final = verdict(primary, shared, signal_ok=None, stat=stat, margin=margin)
+    print("\n[SIGNAL] no signal criterion registered yet, so the inconclusive (signal) path is not applied")
+    print(f"\n[PRE-REGISTERED VERDICT] primary={PRIMARY}: gate {primary.upper()} -> {final.upper()} "
           f"(AD in-domain reference {100 * pl.AD_INDOMAIN_REF:.1f}%, reference only)")
+    print(f"  meaning: {VERDICTS.get(final, 'gate passed; rule identity is not assessed without a registered criterion')}")
     summary = {
-        "primary_condition": PRIMARY, "primary_label": primary, "labels": labels, "conditions": cond,
+        "primary_condition": PRIMARY, "primary_label": primary, "gate_label": primary, "verdict": final,
+        "shared_rule": {"statistic": stat, "margin": margin, "e_floor": shared.get("E_floor"), "signal_ok": None,
+                        "calibration": cal["path"] if cal else None},
+        "labels": labels, "conditions": cond,
         "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_at_edge": lam is not None and lam in (LAM_GRID[0], LAM_GRID[-1]), "lam_scores_val": lam_scores},
         "ratios": ratios, "signal": sig, "skipped": SKIPPED, "shared": shared,
         "nulls": {"n_null": len(nulls), "real_improvement": real_imp, "p": p, "trials": nulls,
