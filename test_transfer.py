@@ -292,6 +292,19 @@ def test_real_ad_margin_wiring():
     return f"report-only gate wired: FKPP t>0 improvement {100 * g['relative_improvement']:+.2f}% -> passed={g['passed']}"
 
 
+NOISE_SUM = re.compile(r"^(  state \d+: sum=)([-+0-9.eE]+)(, max\|corr_i\|=[0-9.]+ \[(?:PASS|FAIL)\])$")
+
+
+def zero_noise(line):
+    """The neural-correction conservation check prints a sum that is exactly 0 in exact arithmetic;
+    its last bits depend on summation order. A sum below 1e-12 in size is compared as 0. Every other
+    character of the line, and every other line, must match exactly."""
+    m = NOISE_SUM.match(line)
+    if m and abs(float(m.group(2))) < 1e-12:
+        return m.group(1) + "0" + m.group(3)
+    return line
+
+
 def test_default_run_identical():
     if not (BASELINE / "synthetic_baseline.txt").exists():
         return "SKIPPED: synthetic_baseline.txt not found, default run not compared"
@@ -300,9 +313,13 @@ def test_default_run_identical():
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     old = (BASELINE / "synthetic_baseline.txt").read_text().splitlines()
     new = (r.stdout + r.stderr).splitlines()
-    diff = [(i, a, b) for i, (a, b) in enumerate(zip(old, new)) if a != b]
-    assert len(old) == len(new) and not diff, f"{len(diff)} differing lines, first: {diff[:3]}; lengths {len(old)} vs {len(new)}"
-    return f"default synthetic run byte-identical to baseline ({len(old)} lines)"
+    diff = [(i + 1, a, b) for i, (a, b) in enumerate(zip(old, new)) if zero_noise(a) != zero_noise(b)]
+    assert len(old) == len(new) and not diff, (
+        f"{len(diff)} differing lines; lengths {len(old)} vs {len(new)}\n"
+        + "\n".join(f"  L{n}:\n    baseline: {a}\n    new     : {b}" for n, a, b in diff))
+    n_noise = sum(1 for a, b in zip(old, new) if a != b)
+    return (f"default synthetic run identical to baseline ({len(old)} lines; {n_noise} neural-correction "
+            f"conservation sums below 1e-12 compared as 0)")
 
 
 TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
