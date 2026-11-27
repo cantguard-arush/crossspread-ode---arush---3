@@ -583,6 +583,75 @@ def manifest_record(source):
     return {"options": m["options"], "output_sha256": m["output_sha256"], "inputs": m["inputs"]}
 
 
+def file_sha256(path):
+    """Raw-byte SHA-256, the same as the prep manifests' output_sha256."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def input_files(ad_source, pd_source):
+    """Every file a transfer run reads, by role."""
+    if ad_source == "synthetic":
+        d = pl.SYNTH_DIR
+        files = {"connectome": d / "synthetic_connectome.csv", "ad": d / "Ad_atrophy_longitudinal.csv", "pd": d / "Pd_atrophy_longitudinal.csv"}
+    else:
+        files = {"connectome": pl.REAL_DIR / "connectome_82region.csv",
+                 "ad": pl.REAL_DIR / (MANIFEST_FILES.get(ad_source) or "Ad_atrophy_real.csv"), "pd": pl.REAL_DIR / PPMI_PD_NAME}
+    files["ground_truth"] = pl.CONFIG_DIR / "ground_truth_params.json"
+    return files
+
+
+def input_sha256(ad_source, pd_source):
+    return {role: file_sha256(path) if path.exists() else None for role, path in input_files(ad_source, pd_source).items()}
+
+
+def registered_constants():
+    """Settings that change results but live in code; the code hashes cover them too, this makes them readable."""
+    import inspect
+    return {"huber_delta": pl.HUBER_DELTA, "z_cap": pl.Z_CAP, "null_seed": NULL_SEED, "swaps_per_edge": SWAPS_PER_EDGE,
+            "noise_sigma": NOISE_SIGMA, "fit_lr": inspect.signature(fit_rates).parameters["lr"].default,
+            "patient_clock_lr": inspect.signature(fit_patient_clock).parameters["lr"].default,
+            "k_a_clamp": [1e-3, 5.0], "optimizer": "Adam", "solver": "dopri5, torchdiffeq default tolerances", "dtype": "float64",
+            "train_check_fractions": list(TRAIN_CHECK_FRACTIONS)}
+
+
+def library_versions():
+    import scipy
+    import torchdiffeq
+    return {"python": sys.version.split()[0], "torch": torch.__version__, "torchdiffeq": getattr(torchdiffeq, "__version__", None),
+            "numpy": np.__version__, "pandas": pd.__version__, "scipy": scipy.__version__}
+
+
+def git_rule_problems(path, files=CALIBRATED_CODE, cwd=None):
+    """Real-data evaluation needs the rule file committed unchanged, its commit on a remote-tracking
+    branch (pushed and fetched), and no uncommitted change to the analysis code."""
+    here = Path(cwd) if cwd else Path(__file__).resolve().parent
+    git = lambda *a: subprocess.run(["git", *a], cwd=here, capture_output=True, text=True)
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode:
+        return ["not inside a git repository"]
+    try:
+        rel = Path(path).resolve().relative_to(Path(top.stdout.strip()).resolve()).as_posix()
+    except ValueError:
+        return [f"the rule file {Path(path).name} is outside the repository; use --prereg-path prereg/prereg.json"]
+    probs = []
+    if git("ls-files", "--error-unmatch", rel).returncode:
+        probs.append("the rule file is not committed")
+    elif git("diff", "--quiet", "HEAD", "--", rel).returncode:
+        probs.append("the rule file differs from its committed version")
+    else:
+        last = git("log", "-n1", "--format=%H", "--", rel).stdout.strip()
+        if not git("branch", "-r", "--contains", last).stdout.strip():
+            probs.append("the commit with the rule file is on no remote-tracking branch: push it (then fetch) first")
+    dirty = [f for f in files if git("diff", "--quiet", "HEAD", "--", f).returncode]
+    if dirty:
+        probs.append(f"uncommitted changes to {', '.join(dirty)}")
+    return probs
+
+
 def file_sha256_lf(path):
     return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
@@ -633,6 +702,13 @@ def registration_problems(spec):
                 probs.append("the calibration is stale: transfer.py, pipeline.py or calibrate.py changed after it ran")
         if spec.get("signal_criterion") is None:
             probs.append("no signal criterion registered yet")
+        for role, sha in (spec.get("data_sha256") or {}).items():
+            if sha is None:
+                probs.append(f"input file missing: {role}")
+        for who, rec in (spec.get("prep_manifests") or {}).items():
+            sha = (spec.get("data_sha256") or {}).get(who)
+            if rec is not None and not rec.get("missing") and sha is not None and rec["output_sha256"] != sha:
+                probs.append(f"the {who} file changed after its prep manifest was written")
     return probs
 
 
@@ -670,6 +746,10 @@ def prereg_spec(args):
         "forecast_scans": FORECAST_SCANS,
         "patient_clock_baseline": "forecast restarted from the last observed scan, compared with that scan carried forward",
         "min_cell": MIN_CELL,
+        "constants": registered_constants(),
+        "library_versions": library_versions(),
+        "code_sha256": code_sha256(),
+        "data_sha256": input_sha256(args.ad_source, args.pd_source),
     }
     spec["pd_max_years"] = getattr(args, "pd_max_years", None)
     spec["prep_manifests"] = None if args.ad_source == "synthetic" else {"ad": manifest_record(args.ad_source), "pd": manifest_record(args.pd_source)}
@@ -709,6 +789,8 @@ def gate(spec, path):
         print(f"[PREREG GATE] STOP: prereg.json does not match the code/flags on: {', '.join(bad)}. Test evaluation refused")
         return False
     probs = registration_problems(spec)
+    if spec.get("ad_source") != "synthetic" or spec.get("pd_source") != "synthetic":
+        probs += git_rule_problems(path)
     if probs:
         print(f"[PREREG GATE] STOP: {'; '.join(probs)}. Test evaluation refused")
         return False
@@ -802,7 +884,7 @@ def write_summary(summary, results_dir):
 def run(args):
     results_dir = Path(args.results_dir) if getattr(args, "results_dir", None) else pl.BASE_DIR / "results"
     spec = prereg_spec(args)
-    path = results_dir / "prereg.json"
+    path = Path(args.prereg_path) if getattr(args, "prereg_path", None) else results_dir / "prereg.json"
     if args.write_prereg:
         return write_prereg(spec, path)
     if not gate(spec, path):
