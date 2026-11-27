@@ -437,6 +437,121 @@ def signal_check(pts, idx, split_name):
     return out
 
 
+HC_PPMI_NAME = "Hc_atrophy_PPMI.csv"
+TRAIN_CHECK_FRACTIONS = (0.40, 0.20)
+
+
+def coarse(vals, step, cap=None):
+    """Distribution of vals rounded to `step` (capped at `cap`), as calibration values/probs. A bin with
+    fewer than MIN_CELL entries is merged into its nearest bin, so no small count is printed."""
+    v = np.round(np.asarray(vals, dtype=float) / step) * step
+    if cap is not None:
+        v = np.minimum(v, cap)
+    keys, counts = np.unique(v, return_counts=True)
+    bins = {float(k): int(c) for k, c in zip(keys, counts)}
+    while len(bins) > 1 and min(bins.values()) < MIN_CELL:
+        b = min(bins, key=lambda x: (bins[x], x))
+        near = min((x for x in bins if x != b), key=lambda x: (abs(x - b), -bins[x]))
+        bins[near] += bins.pop(b)
+    tot = sum(bins.values())
+    keys = sorted(bins)
+    return {"values": [round(k, 4) for k in keys], "probs": [round(bins[k] / tot, 4) for k in keys]}
+
+
+def describe(pts, idx):
+    """Aggregates over the patients in idx only: scan counts, gaps, zero share, observed change. No fit."""
+    if len(idx) < MIN_CELL:
+        return {"n_patients": len(idx), "suppressed": True}
+    sel = [pts[i] for i in idx]
+    gaps = np.concatenate([np.diff(p["times"]) for p in sel])
+    allv = np.concatenate([p["values"] for p in sel])
+    both0, dxy, sgn = [], [], []
+    for p in sel:
+        v, g = p["values"], np.diff(p["times"])
+        both0.append(((v[:-1] == 0) & (v[1:] == 0)).mean(axis=1))
+        dxy.append(np.abs(np.diff(v, axis=0)).mean(axis=1) / g)
+        sgn.append((v[1:].sum(axis=1) - v[:-1].sum(axis=1)) / g)
+    dxy, sgn = np.concatenate(dxy), np.concatenate(sgn)
+    q = lambda x: [round(float(t), 4) for t in np.percentile(x, [10, 25, 50, 75, 90])]
+    return {"n_patients": len(idx), "n_intervals": int(len(gaps)),
+            "scans": coarse([len(p["times"]) for p in sel], 1, cap=6), "gap_years": coarse(gaps, 0.5),
+            "gap_quantiles_10_25_50_75_90": q(gaps), "follow_up_years_quantiles": q([p["times"][-1] - p["times"][0] for p in sel]),
+            "zero_share": float((allv == 0).mean()), "one_share": float((allv == 1).mean()),
+            "zero_both_scans_share": float(np.concatenate(both0).mean()),
+            "mean_abs_dx_per_year": float(dxy.mean()), "mean_abs_dx_per_year_quantiles": q(dxy),
+            "mean_burden_change_per_year": float(sgn.mean()), "baseline_mean_x": float(np.mean([p["values"][0].mean() for p in sel]))}
+
+
+def hc_noise(path, region_order, max_gap=None):
+    """Measurement noise in w units from healthy controls with 2+ scans: consecutive differences of raw
+    w-scores (aging is regressed out, so their expected change is 0). sigma_w = 1.4826 * MAD(dw) / sqrt(2),
+    with the plain SD version beside it; x = clip(-w, 0, 3) / 3, so sigma_x = sigma_w / 3. The controls
+    also define the w reference, so this is in-sample and may slightly understate the noise."""
+    df = pd.read_csv(path)
+    d, n_hc = [], 0
+    for _, g in df.groupby("patient_id"):
+        g = g.sort_values("time_years")
+        if len(g) < 2:
+            continue
+        w, t = g[region_order].to_numpy(dtype=float), g["time_years"].to_numpy(dtype=float)
+        keep = np.diff(t) <= max_gap if max_gap is not None else np.ones(len(t) - 1, dtype=bool)
+        if keep.any():
+            n_hc += 1
+            d.append(np.diff(w, axis=0)[keep].ravel())
+    d = np.concatenate(d) if d else np.array([])
+    if n_hc < MIN_CELL or d.size == 0:
+        return {"n_controls": n_hc, "suppressed": True}
+    mad = float(np.median(np.abs(d - np.median(d))))
+    s_mad, s_sd = 1.4826 * mad / np.sqrt(2), float(np.std(d)) / np.sqrt(2)
+    return {"n_controls": n_hc, "n_region_differences": int(d.size), "max_gap_years": max_gap,
+            "sigma_w_mad": float(s_mad), "sigma_w_sd": float(s_sd), "sigma_x_mad": float(s_mad / 3), "mean_dw": float(d.mean())}
+
+
+def train_checks(args, hc_path=None):
+    """Train-only descriptors for the final calibration (no model fit, no performance of any kind).
+    PD uses the first 40% of the registered permutation, which is training data under both candidate
+    splits (40/20/40 and 70/15/15); AD uses its registered train split. Nothing is printed per patient."""
+    gt, W, L, ad, pdp = load_cohorts(args.ad_source, args.pd_source, getattr(args, "pd_max_years", None))
+    n = len(pdp)
+    tr40 = pl.patient_split(n, fractions=TRAIN_CHECK_FRACTIONS)[0]
+    for fr in ((0.70, 0.15), tuple(SPLIT_FRACTIONS["pd"])):
+        assert set(tr40) <= set(pl.patient_split(n, fractions=fr)[0]), "the 40% set is not inside a candidate train split"
+    ad_tr = pl.patient_split(len(ad), fractions=SPLIT_FRACTIONS["ad"])[0]
+    out = {"pd_n_patients": n, "ad_n_patients": len(ad), "pd_train40": describe(pdp, tr40), "ad_train": describe(ad, ad_tr)}
+    if hc_path is None and args.pd_source == "ppmi":
+        hc_path = pl.REAL_DIR / HC_PPMI_NAME
+    out["hc_noise"] = None
+    if hc_path is not None and Path(hc_path).exists():
+        med = (out["pd_train40"].get("gap_quantiles_10_25_50_75_90") or [None] * 5)[2]
+        out["hc_noise"] = {"all_gaps": hc_noise(hc_path, gt["region_order"]),
+                           "gaps_up_to_pd_median": hc_noise(hc_path, gt["region_order"], max_gap=med) if med else None}
+    print("\n[TRAIN CHECKS] descriptors only: PD = first 40% of the permutation (train under 40/20/40 and 70/15/15), "
+          "AD = its train split. No model fit, no PD test patient, no per-patient value.")
+    print(f"  PD patients {n} (train40 {len(tr40)}), AD patients {len(ad)} (train {len(ad_tr)})")
+    for name in ("pd_train40", "ad_train"):
+        d = out[name]
+        if d.get("suppressed"):
+            print(f"  {name}: fewer than {MIN_CELL} patients, suppressed")
+            continue
+        print(f"  {name}: scans {d['scans']}; gaps (0.5 y bins) {d['gap_years']}; gap quantiles {d['gap_quantiles_10_25_50_75_90']}")
+        print(f"    zero share {100 * d['zero_share']:.1f}% (both scans of a pair {100 * d['zero_both_scans_share']:.1f}%), "
+              f"at 1: {100 * d['one_share']:.2f}%; mean |dx|/yr {d['mean_abs_dx_per_year']:.4f} {d['mean_abs_dx_per_year_quantiles']}; "
+              f"mean burden change/yr {d['mean_burden_change_per_year']:+.4f}; baseline mean x {d['baseline_mean_x']:.4f}")
+    hc = out["hc_noise"]
+    if hc is None:
+        print("  healthy-control noise: no control file" + ("" if args.pd_source == "ppmi" else " (synthetic run)"))
+    else:
+        for k, h in hc.items():
+            if h is None or h.get("suppressed"):
+                print(f"  healthy-control noise ({k}): fewer than {MIN_CELL} controls or no pairs, suppressed")
+            else:
+                print(f"  healthy-control noise ({k}): {h['n_controls']} controls; sigma_w {h['sigma_w_mad']:.4f} (MAD), "
+                      f"{h['sigma_w_sd']:.4f} (SD); sigma_x {h['sigma_x_mad']:.4f}; mean dw {h['mean_dw']:+.4f}")
+    print("\n[TRAIN CHECKS JSON]")
+    print(json.dumps(out, sort_keys=True))
+    return 0
+
+
 def git_info():
     here = Path(__file__).resolve().parent
     try:

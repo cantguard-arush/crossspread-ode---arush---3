@@ -1726,7 +1726,12 @@ if __name__ == "__main__":
     parser.add_argument("--calibration", default=None,
                         help="transfer mode only: calibration_report.json from calibrate.py, which sets the "
                              "shared-rule statistic, margin and E floor (off by default: no shared-rule verdict)")
+    parser.add_argument("--train-checks", action="store_true",
+                        help="transfer mode only: print train-only descriptors (scans, gaps, zero share, observed change, "
+                             "healthy-control noise) for the calibration; no model fit, no PD test patient (off by default)")
     args = parser.parse_args()
+    if args.train_checks and (args.mode != "transfer" or args.write_prereg):
+        parser.error("--train-checks needs --mode transfer and cannot be combined with --write-prereg")
     if args.pd_max_years is not None and (args.mode != "transfer" or args.pd_max_years < 0):
         parser.error("--pd-max-years needs --mode transfer and a value of 0 or more")
     if args.calibration is not None and args.mode != "transfer":
@@ -1736,6 +1741,8 @@ if __name__ == "__main__":
             parser.error("--mode transfer requires --ad-source and --pd-source (no defaults)")
         sys.modules.setdefault("pipeline", sys.modules["__main__"])
         import transfer
+        if args.train_checks:
+            raise SystemExit(transfer.train_checks(args))
         raise SystemExit(transfer.run(args))
 
     # --- Name the cohort in the printed output of the real-data paths. "real AD" is
