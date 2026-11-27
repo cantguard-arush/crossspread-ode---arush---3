@@ -1,6 +1,6 @@
 {
  "status": "placeholder",
- "note": "Placeholder values copied from the synthetic generator (config/ground_truth_params.json). Replace the ad and pd blocks, true_rule, split and levels with train-only aggregates from the real workspace before the final run. Values computed from scan values (noise, zero share, change size) must come from PD train or healthy controls only.",
+ "note": "Placeholder values copied from the synthetic generator (config/ground_truth_params.json). Replace the ad and pd blocks, true_rule, split and levels with train-only aggregates from the real workspace before the final run. Values computed from scan values (noise, zero share, change size) must come from PD train or healthy controls only. In the final run the binding level (where the margin is chosen) is the level matched to the PD-train descriptors, not c = 1.0.",
  "seed": 20261123,
  "connectome": "synthetic",
  "true_rule": {"k": 0.80, "a": 0.70},
@@ -17,7 +17,7 @@
  "binding_level": "strong",
  "pilot_n": 200,
  "n_ad_replicates": 5,
- "cohorts": {"A": 100, "B": 200, "null_A": 100, "mild_B": 100, "detect_B": 100, "check_B": 100},
+ "cohorts": {"A": 100, "B": 200, "null_A": 100, "mild_A": 100, "mild_B": 100, "detect_B": 100, "check_B": 100},
  "scenarios": {"existing_multiplier": 2.2857, "mild_multiplier": 1.5, "detect_multipliers": [1.25, 1.75]},
  "margin_grid": {"G": [0.005, 0.01, 0.02, 0.03, 0.05, 0.075], "E": [0.70, 0.75, 0.80, 0.85, 0.90, 0.95]},
  "criteria": {"power_min": 0.80, "false_shared_max": 0.05, "min_confirm_n": 100}

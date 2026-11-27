@@ -29,11 +29,18 @@ How the choice is made:
   - The choice is made at the binding signal level only. There the eligible (statistic, margin) pairs
     have power >= 80% (shared verdict under a shared rule) and false-shared <= 5% (shared verdict under
     the existing a/k difference) on set A. The highest power wins; ties go to the higher rate of
-    "useful but rule differs".
+    "useful but rule differs" under the mild a/k difference (set A cohorts of their own), then under
+    the existing difference. Only if those still tie does the order of the names decide, and the
+    report lists the pairs that were still tied.
   - Weaker signal levels make no choice. They are a false-positive check with the chosen statistic and
     margin, on set B only: shared verdicts under the a/k difference and "differs" verdicts under a
     shared rule must each stay at or below 5%. At weak signal most cohorts stop at the gate (the Nov 4
     2% rule, unchanged), which the verdict counts show.
+  - Resuming: each cohort records a fingerprint of the settings that change its result (everything in
+    the params file except the cohort counts, the margin grid, the criteria, the status and the note).
+    A rerun with more cohorts reuses the cohorts already run, recomputes one of them first and stops
+    if it differs. Results from an older params file are reused only when that file is given with
+    --legacy-params and has the same fingerprint.
   - The choice is registered only if set B confirms both thresholds with at least min_confirm_n
     cohorts in each set-B cell, so a small trial run can never produce a usable margin. Otherwise the report says
     plainly that a cohort of this size cannot separate the rules.
@@ -80,6 +87,15 @@ def file_sha256_lf(path):
 
 def code_hashes():
     return quiet_import()[1].code_sha256()
+
+
+SIM_IGNORED = ("status", "note", "cohorts", "margin_grid", "criteria", "_stage0_n")
+
+
+def sim_sha256(P):
+    """Fingerprint of the settings that change any one cohort's result (includes the fit epochs)."""
+    core = {k: v for k, v in P.items() if k not in SIM_IGNORED}
+    return hashlib.sha256(json.dumps(core, sort_keys=True).encode()).hexdigest()
 
 
 def seed_of(*parts):
@@ -199,7 +215,8 @@ def ad_replicate(task):
     pts = simulate_cohort(np.random.RandomState(task["seed"]), L, task["spec"], task["rule"], task["c"], task["seed_idx"], task["spec"]["n_patients"])
     tr, _, _ = pl.patient_split(len(pts), fractions=tuple(task["ad_split"]))
     fit = tf.fit_rates(pts, L, tr, n_epochs=task["epochs"])
-    return {"kind": "ad", "key": task["key"], "params_sha256": task["params_sha256"], "k": fit["k"], "a": fit["a"],
+    return {"kind": "ad", "key": task["key"], "params_sha256": task["params_sha256"], "sim_sha256": task["sim_sha256"],
+            "k": fit["k"], "a": fit["a"],
             "bound_hit": bool(min(fit["k"], fit["a"]) <= 1e-3 + 1e-12 or max(fit["k"], fit["a"]) >= 5.0 - 1e-12),
             "seconds": time.time() - t0}
 
@@ -219,7 +236,8 @@ def pd_cohort(task):
     s = tf.summarize(ppc)
     gate = "suppressed" if s.get("suppressed") else tf.classify(s["improvement"], s["improvement_ci"][0])
     sh = tf.shared_stats(ppc, ppr, e_floor=0.0)
-    rec = {"kind": "pd", "key": task["key"], "params_sha256": task["params_sha256"], "scenario": task["scenario"],
+    rec = {"kind": "pd", "key": task["key"], "params_sha256": task["params_sha256"], "sim_sha256": task["sim_sha256"],
+           "scenario": task["scenario"],
            "level": task["level"], "set": task["set"], "gate": gate, "c_fit": clk["c"], "k_refit": ref["k"], "a_refit": ref["a"],
            "bound_hit": bool(clk["c"] <= tf.C_MIN * (1 + 1e-9) or clk["c"] >= tf.C_MAX * (1 - 1e-9)
                              or min(ref["k"], ref["a"]) <= 1e-3 + 1e-12 or max(ref["k"], ref["a"]) >= 5.0 - 1e-12),
@@ -271,12 +289,13 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
         same = {s: by.get(("same", name, s), []) for s in "AB"}
         ex = {s: by.get((f"diff_{m_ex}", name, s), []) for s in "AB"}
         mild = by.get((f"diff_{m_mild}", name, "B"), [])
+        mild_A = by.get((f"diff_{m_mild}", name, "A"), [])
         grid = []
         for stat, margins in grids.items():
             for m in margins:
                 grid.append({"statistic": stat, "margin": m,
                              "power_A": rate(same["A"], stat, m, floor, tf, SH), "false_shared_A": rate(ex["A"], stat, m, floor, tf, SH),
-                             "differs_A": rate(ex["A"], stat, m, floor, tf, DIF),
+                             "differs_A": rate(ex["A"], stat, m, floor, tf, DIF), "differs_mild_A": rate(mild_A, stat, m, floor, tf, DIF),
                              "power_B": rate(same["B"], stat, m, floor, tf, SH), "false_shared_B": rate(ex["B"], stat, m, floor, tf, SH),
                              "differs_B": rate(ex["B"], stat, m, floor, tf, DIF),
                              "false_shared_mild_B": rate(mild, stat, m, floor, tf, SH), "differs_mild_B": rate(mild, stat, m, floor, tf, DIF)})
@@ -284,7 +303,9 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
         crit = P["criteria"]
         elig = [g for g in grid if ok(g["power_A"], lo=crit["power_min"]) and ok(g["false_shared_A"], hi=crit["false_shared_max"])] \
             if name == P["binding_level"] else []
-        pick = sorted(elig, key=lambda g: (-g["power_A"]["rate"], -(g["differs_A"]["rate"] or 0.0), g["statistic"], g["margin"]))[0] if elig else None
+        pick = sorted(elig, key=lambda g: (-g["power_A"]["rate"], -(g["differs_mild_A"]["rate"] or 0.0), -(g["differs_A"]["rate"] or 0.0),
+                                           g["statistic"], g["margin"]))[0] if elig else None
+        tied = [g for g in elig if pick and all(g[k]["rate"] == pick[k]["rate"] for k in ("power_A", "differs_mild_A", "differs_A"))]
         confirmed = bool(pick and ok(pick["power_B"], lo=crit["power_min"]) and ok(pick["false_shared_B"], hi=crit["false_shared_max"])
                          and min(pick["power_B"]["n"], pick["false_shared_B"]["n"]) >= crit["min_confirm_n"])
         cells = {}
@@ -303,7 +324,8 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
                     detect.append({"multiplier": m, "differs_B": rate(rs, pick["statistic"], pick["margin"], floor, tf, DIF)})
         hit = [d["multiplier"] for d in detect if ok(d["differs_B"], lo=crit["power_min"])]
         out_levels[name] = {"level": lv, "grid": grid, "pick": {k: pick[k] for k in ("statistic", "margin")} if pick else None,
-                            "pick_rates": pick, "confirmed_on_B": confirmed, "cells": cells, "detect": detect,
+                            "pick_rates": pick, "tied_by_name": [[g["statistic"], g["margin"]] for g in tied] if len(tied) > 1 else [],
+                            "confirmed_on_B": confirmed, "cells": cells, "detect": detect,
                             "smallest_multiplier_detected_80": min(hit) if hit else None}
     ok = lambda r, hi: r["rate"] is not None and r["rate"] <= hi
     fmax = P["criteria"]["false_shared_max"]
@@ -377,11 +399,12 @@ def write_report(rep, out):
                 L.append("")
             continue
         L += [f"pick on set A: {json.dumps(lv['pick'])}; confirmed on set B: {lv['confirmed_on_B']}; "
-              f"smallest a/k multiplier detected 80%: {lv['smallest_multiplier_detected_80']}", "",
-              "| stat | margin | power A | false-shared A | differs A | power B | false-shared B | differs B | false-shared mild B | differs mild B |",
-              "|---|---|---|---|---|---|---|---|---|---|"]
+              f"smallest a/k multiplier detected 80%: {lv['smallest_multiplier_detected_80']}"
+              + (f"; still tied after the tie-breaks, decided by name: {lv['tied_by_name']}" if lv["tied_by_name"] else ""), "",
+              "| stat | margin | power A | false-shared A | differs A | differs mild A | power B | false-shared B | differs B | false-shared mild B | differs mild B |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
         for g in lv["grid"]:
-            L.append(f"| {g['statistic']} | {g['margin']} | {pc(g['power_A'])} | {pc(g['false_shared_A'])} | {pc(g['differs_A'])} | "
+            L.append(f"| {g['statistic']} | {g['margin']} | {pc(g['power_A'])} | {pc(g['false_shared_A'])} | {pc(g['differs_A'])} | {pc(g['differs_mild_A'])} | "
                      f"{pc(g['power_B'])} | {pc(g['false_shared_B'])} | {pc(g['differs_B'])} | {pc(g['false_shared_mild_B'])} | {pc(g['differs_mild_B'])} |")
         L += ["", "| cell | n | mean I_clock | mean I_refit | mean G | gate transfer | bound hits |", "|---|---|---|---|---|---|---|"]
         for cell, c in sorted(lv["cells"].items()):
@@ -400,7 +423,8 @@ def build_tasks(P, levels, frozen, params_sha, seed_idx_pd, stage0=False):
     true = P["true_rule"]
     m_ex, m_mild = P["scenarios"]["existing_multiplier"], P["scenarios"]["mild_multiplier"]
     nA, nB = P["cohorts"]["A"], P["cohorts"]["B"]
-    common = {"spec": P["pd"], "seed_idx": seed_idx_pd, "split": P["split"], "epochs": P["_epochs"], "params_sha256": params_sha}
+    common = {"spec": P["pd"], "seed_idx": seed_idx_pd, "split": P["split"], "epochs": P["_epochs"], "params_sha256": params_sha,
+              "sim_sha256": sim_sha256(P)}
     cells = [("null", "none", 1.0, 0.0, "A", P["cohorts"]["null_A"])]
     for lv in levels:
         sets = (("A", nA), ("B", nB)) if lv["name"] == P["binding_level"] else (("B", P["cohorts"]["check_B"]),)
@@ -408,6 +432,8 @@ def build_tasks(P, levels, frozen, params_sha, seed_idx_pd, stage0=False):
             cells.append(("same", lv["name"], 1.0, lv["c"], s, n))
             cells.append((f"diff_{m_ex}", lv["name"], m_ex, lv["c"], s, n))
         cells.append((f"diff_{m_mild}", lv["name"], m_mild, lv["c"], "B", P["cohorts"]["mild_B"]))
+        if lv["name"] == P["binding_level"]:
+            cells.append((f"diff_{m_mild}", lv["name"], m_mild, lv["c"], "A", P["cohorts"]["mild_A"]))
     bind = next((lv for lv in levels if lv["name"] == P["binding_level"]), None)
     if bind:
         for m in P["scenarios"]["detect_multipliers"]:
@@ -425,7 +451,7 @@ def build_tasks(P, levels, frozen, params_sha, seed_idx_pd, stage0=False):
     return tasks
 
 
-def run(params_path, out, workers, stage0=False, overrides=None):
+def run(params_path, out, workers, stage0=False, overrides=None, legacy_params=None):
     P = json.loads(Path(params_path).read_text())
     if "_epochs" in P or "_stage0_n" in P:
         sys.exit("[STOP] _epochs and _stage0_n are internal; the params file may not set them")
@@ -435,6 +461,14 @@ def run(params_path, out, workers, stage0=False, overrides=None):
     P["_stage0_n"] = max(workers, 2)
     if P["_epochs"] != tf.EPOCHS and not SELF_TEST:
         sys.exit("[STOP] calibration must use the registered epochs")
+    sim = sim_sha256(P)
+    legacy = None
+    if legacy_params is not None:
+        LP = json.loads(Path(legacy_params).read_text())
+        LP["_epochs"] = P["_epochs"]
+        legacy = file_sha256_lf(legacy_params)
+        if sim_sha256(LP) != sim:
+            sys.exit("[STOP] --legacy-params differs from --params in a setting that changes cohort results")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     hashes = code_hashes()
@@ -454,13 +488,16 @@ def run(params_path, out, workers, stage0=False, overrides=None):
     if log.exists() and not stage0:
         for line in log.read_text().splitlines():
             r = json.loads(line)
-            if r["params_sha256"] != params_sha:
-                sys.exit(f"[STOP] {log} holds results from different params; use a new --out folder")
+            same = r["params_sha256"] == params_sha or r.get("sim_sha256") == sim \
+                or (legacy is not None and "sim_sha256" not in r and r["params_sha256"] == legacy)
+            if not same:
+                sys.exit(f"[STOP] {log} holds results from params that change cohort results; use a new --out folder")
             done[r["key"]] = r
     ctx = get_context("spawn")
     with ctx.Pool(workers, initializer=_init, initargs=(L, 1)) as pool:
         ad_tasks = [{"key": f"AD|{j}", "seed": seed_of(P["seed"], "AD", j), "spec": P["ad"], "rule": true, "c": P["ad"].get("c", 1.0),
-                     "seed_idx": seed_ad, "ad_split": tf.SPLIT_FRACTIONS["ad"], "epochs": P["_epochs"], "params_sha256": params_sha}
+                     "seed_idx": seed_ad, "ad_split": tf.SPLIT_FRACTIONS["ad"], "epochs": P["_epochs"], "params_sha256": params_sha,
+                     "sim_sha256": sim}
                     for j in range(1 if stage0 else P["n_ad_replicates"])]
         t0 = time.time()
         todo = [t for t in ad_tasks if t["key"] not in done]
@@ -474,7 +511,18 @@ def run(params_path, out, workers, stage0=False, overrides=None):
         frozen = [(done[t["key"]]["k"], done[t["key"]]["a"]) for t in ad_tasks]
         tasks = build_tasks(P, levels, frozen, params_sha, seed_pd, stage0)
         todo = [t for t in tasks if t["key"] not in done]
-        print(f"[CALIBRATE] {len(tasks)} PD cohorts ({len(tasks) - len(todo)} already done)", flush=True)
+        reused = sorted(t["key"] for t in tasks if t["key"] in done)
+        print(f"[CALIBRATE] {len(tasks)} PD cohorts ({len(reused)} already done)", flush=True)
+        reuse_check = None
+        if reused and not stage0:
+            t = next(t for t in tasks if t["key"] == reused[0])
+            again, old = pool.apply(pd_cohort, (t,)), done[reused[0]]
+            fields = ("gate", "c_fit", "k_refit", "a_refit", "I_clock", "I_refit", "G", "G_ci", "E_ci")
+            diff = [f for f in fields if again.get(f) != old.get(f)]
+            if diff:
+                sys.exit(f"[STOP] reused cohort {reused[0]} recomputes differently ({', '.join(diff)}); use a new --out folder")
+            reuse_check = reused[0]
+            print(f"[CALIBRATE] reused cohort {reused[0]} recomputed identically", flush=True)
         t0, secs = time.time(), []
         for j, r in enumerate(pool.imap_unordered(pd_cohort, todo), 1):
             done[r["key"]] = r
@@ -494,7 +542,7 @@ def run(params_path, out, workers, stage0=False, overrides=None):
         return {"ad_seconds": ad_sec, "pd_seconds": per, "full_cohorts": len(full), "projected_hours": hours}
     recs = [done[t["key"]] for t in tasks]
     timing = {"pd_cohorts": len(recs), "pd_seconds_mean": float(np.mean([r["seconds"] for r in recs])), "workers": workers,
-              "wall_hours": (time.time() - t_wall) / 3600}
+              "wall_hours": (time.time() - t_wall) / 3600, "reused_cohorts": len(reused), "reuse_check": reuse_check}
     rep = analyse(P, levels, [{"k": k, "a": a} for k, a in frozen], recs, timing, hashes, params_sha)
     write_report(rep, out)
     print(f"\n[CALIBRATE] wrote {out / REPORT_NAME} and calibration_report.md")
@@ -511,7 +559,7 @@ def self_test():
     from check_paste import scan
     P = json.loads((HERE / "calibration_params.json").read_text())
     P.update(status="self-test", pilot_n=40, n_ad_replicates=1,
-             cohorts={"A": 2, "B": 2, "null_A": 2, "mild_B": 2, "detect_B": 0, "check_B": 2},
+             cohorts={"A": 2, "B": 2, "null_A": 2, "mild_B": 2, "mild_A": 2, "detect_B": 0, "check_B": 2},
              levels=[{"name": "strong", "c": 1.0}, {"name": "weak", "c": 0.1}], binding_level="strong")
     P["pd"] = dict(P["pd"], n_patients=70)
     P["ad"] = dict(P["ad"], n_patients=70)
@@ -522,10 +570,10 @@ def self_test():
             rep = run(pp, Path(tmp) / "out", workers=2, overrides={"epochs": 10})
         assert rep["code_sha256"] == code_hashes(), "report code hashes do not match the files"
         lv = rep["levels"]["strong"]
-        n_cells = 1 + 2 * 2 + 1
+        n_cells = 1 + 2 * 2 + 2
         assert sum(c["n"] for c in lv["cells"].values()) == 2 * n_cells, "wrong number of cohorts"
         for g in lv["grid"]:
-            for key in ("power_A", "false_shared_A", "differs_A", "power_B", "false_shared_B", "differs_B"):
+            for key in ("power_A", "false_shared_A", "differs_A", "differs_mild_A", "power_B", "false_shared_B", "differs_B"):
                 assert 0.0 <= g[key]["rate"] <= 1.0, f"rate outside [0, 1]: {key}"
         assert rep["e_floor"] >= 0.0 and (rep["chosen"] is None) == (rep["plain_result"] is not None)
         assert rep["chosen"] is None, "a 2-cohort grid produced a registrable choice; min_confirm_n is not enforced"
@@ -545,10 +593,23 @@ def self_test():
         task = next(t for t in build_tasks(P2, levels, frozen, rec["params_sha256"], [order.index(r) for r in seeds["PD"]]) if t["key"] == rec["key"])
         again = pd_cohort(task)
         assert again["G"] == rec["G"] and again["gate"] == rec["gate"], "a recomputed cohort differs from its stored record"
+        P3 = dict(P, cohorts=dict(P["cohorts"], mild_A=3), margin_grid={"G": [0.02], "E": [0.9]}, status="self-test more")
+        pp.write_text(json.dumps(P3))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rep3 = run(pp, Path(tmp) / "out", workers=2, overrides={"epochs": 10})
+        assert rep3["timing"]["reused_cohorts"] == rep["timing"]["pd_cohorts"] and rep3["timing"]["reuse_check"], "more cohorts did not reuse the old ones"
+        assert rep3["timing"]["pd_cohorts"] == rep["timing"]["pd_cohorts"] + 1, "the extra cohort was not run"
+        pp.write_text(json.dumps(dict(P3, split=[0.6, 0.2])))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                run(pp, Path(tmp) / "out", workers=2, overrides={"epochs": 10})
+            raise AssertionError("cohorts reused after a setting that changes results")
+        except SystemExit as e:
+            assert "change cohort results" in str(e), e
         text = (Path(tmp) / "out" / "calibration_report.md").read_text() + (Path(tmp) / "out" / REPORT_NAME).read_text()
         assert not scan(text), "id-like text in the calibration report"
     return (f"tiny grid ran, rates valid, code hashes recorded, a cohort reproduces, no choice from a tiny grid, "
-            f"the weak level only checks (set B, no choice), no ids in the report")
+            f"the weak level only checks (set B, no choice), more cohorts reuse the old ones, changed settings refuse reuse, no ids in the report")
 
 
 if __name__ == "__main__":
@@ -557,6 +618,7 @@ if __name__ == "__main__":
     ap.add_argument("--out", default=None)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--stage0", action="store_true", help="time one AD fit and a few PD cohorts, print the full-grid estimate, write nothing")
+    ap.add_argument("--legacy-params", default=None, help="the params file that made the cohorts in --out before fingerprints were recorded")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
@@ -564,4 +626,4 @@ if __name__ == "__main__":
         raise SystemExit(0)
     pl, _ = quiet_import()
     out = Path(a.out) if a.out else pl.BASE_DIR / "results" / "calibration"
-    run(a.params, out, a.workers, stage0=a.stage0)
+    run(a.params, out, a.workers, stage0=a.stage0, legacy_params=a.legacy_params)
