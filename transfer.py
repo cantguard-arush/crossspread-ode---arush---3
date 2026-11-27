@@ -41,6 +41,8 @@ COMPARISONS = [
     "patient_clock (restarted from the last observed scan) vs that scan carried forward, PD test forecast subset",
     "clock_only on the same restarted forecast subset vs that scan carried forward",
     "pd_refit vs persistence on PD test (upper bound)",
+    "ndm_zero_shot and ndm_clock vs persistence on PD test (NDM: AD k fit with a = 0; ndm_clock also fits its own c on PD train)",
+    "clock_only minus ndm_clock on PD test (paired, same resamples): what the growth term adds to the frozen AD rule",
     "real connectome vs degree/strength-preserving shuffled nulls, each with its own AD k,a refit",
     "a/k ratio AD vs PD (train splits, bootstrap refits)",
 ]
@@ -306,6 +308,14 @@ def shared_stats(pp_clock, pp_refit, e_floor=0.0):
         out.update(E=None, E_ci=None, E_computed=False,
                    E_reason=f"I_refit {ir:.4f} (CI lower {ir_lo:.4f}) at or below the floor {e_floor}; G reported alone")
     return out
+
+
+def paired_diff(pp_a, pp_b):
+    """I_a - I_b on the same test patients and points, from the same patient resamples (boot_idx)."""
+    sh = shared_stats(pp_b, pp_a)
+    if sh.get("suppressed"):
+        return sh
+    return {"n_patients": sh["n_patients"], "I_a": sh["I_refit"], "I_b": sh["I_clock"], "diff": sh["G"], "diff_ci": sh["G_ci"]}
 
 
 def verdict(gate_label, shared, signal_ok=None, stat=None, margin=None):
@@ -777,6 +787,14 @@ def write_summary(summary, results_dir):
     lines += ["", "## Shared-rule statistics (clock_only vs pd_refit, PD test, same resamples as every arm)", "",
               f"- criterion: {'statistic ' + str(sr['statistic']) + ', margin ' + str(sr['margin']) if sr['statistic'] is not None else 'not registered'}"]
     lines += [f"- {v}" for v in shared_lines(summary["shared"])]
+    nd = summary.get("ndm")
+    if nd:
+        net = nd["clock_minus_ndm"]
+        lines += ["", "## Growth term (clock_only minus ndm_clock, PD test, same resamples)", "",
+                  f"- NDM fits: AD k={nd['ad_k']:.4f} (a = 0), PD clock c={nd['pd_c']:.4f}",
+                  "- suppressed" if net.get("suppressed") else
+                  f"- I_clock {100 * net['I_a']:+.2f}% minus I_ndm_clock {100 * net['I_b']:+.2f}% = {100 * net['diff']:+.2f} points "
+                  f"[{100 * net['diff_ci'][0]:+.2f}, {100 * net['diff_ci'][1]:+.2f}]"]
     lines += ["", "## PD signal check", "", f"- {json.dumps(summary['signal'])}", "", "## Skipped", ""] + [f"- {key}: {val}" for key, val in SKIPPED.items()]
     (results_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
@@ -809,6 +827,9 @@ def run(args):
     pdf = fit_rates(pdp, L, pd_tr)
     clk = fit_rates(pdp, L, pd_tr, k=adf["k"], a=adf["a"], c=1.0, free=("c",))
     print(f"  AD: k={adf['k']:.4f} a={adf['a']:.4f} | PD refit: k={pdf['k']:.4f} a={pdf['a']:.4f} | PD clock c={clk['c']:.4f}")
+    ndm = fit_rates(ad, L, ad_tr, a=0.0, free=("k",))
+    ndm_c = fit_rates(pdp, L, pd_tr, k=ndm["k"], a=0.0, c=1.0, free=("c",))
+    print(f"  NDM (a = 0): AD k={ndm['k']:.4f} | PD clock c={ndm_c['c']:.4f}")
     m = FORECAST_SCANS
     val_f = [pdp[i] for i in pd_va if len(pdp[i]["times"]) > m]
     lam_scores, lam = {}, None
@@ -836,6 +857,10 @@ def run(args):
     pp_refit = per_patient(evaluate(test, L, pdf["k"], pdf["a"]), len(test))
     cond["clock_only"] = summarize(pp_clock)
     cond["pd_refit"] = summarize(pp_refit)
+    cond["ndm_zero_shot"] = summarize(per_patient(evaluate(test, L, ndm["k"], 0.0), len(test)))
+    pp_ndm = per_patient(evaluate(test, L, ndm["k"], 0.0, ndm_c["c"]), len(test))
+    cond["ndm_clock"] = summarize(pp_ndm)
+    network = paired_diff(pp_clock, pp_ndm)
     shared = shared_stats(pp_clock, pp_refit, e_floor=cal["e_floor"] if cal else 0.0)
     cond["zero_shot_all_pd"] = summarize(per_patient(evaluate(pdp, L, *ka), len(pdp)))
     test_f = [p for p in test if len(p["times"]) > m]
@@ -852,7 +877,7 @@ def run(args):
         cond["persistence"].update({"huber_model": base["huber_persistence"], "huber_persistence": base["huber_persistence"],
                                     "improvement": 0.0, "improvement_ci": [0.0, 0.0], "r_change": None, "r_change_ci": None})
     labels = {}
-    for name in ("clock_only", "zero_shot", "zero_shot_all_pd", "patient_clock_forecast"):
+    for name in ("clock_only", "zero_shot", "zero_shot_all_pd", "patient_clock_forecast", "ndm_zero_shot", "ndm_clock"):
         s = cond.get(name)
         if s and not s.get("suppressed"):
             labels[name] = classify(s["improvement"], s["improvement_ci"][0])
@@ -878,6 +903,9 @@ def run(args):
     print(f"\n[SHARED-RULE STATISTICS -- clock_only vs pd_refit on PD test, same resamples; {crit}]")
     for v in shared_lines(shared):
         print(f"  {v}")
+    print("\n[GROWTH TERM -- clock_only minus ndm_clock on PD test, same resamples; reported, not part of the verdict]")
+    print("  suppressed" if network.get("suppressed") else
+          f"  {100 * network['diff']:+.2f} points [{100 * network['diff_ci'][0]:+.2f}, {100 * network['diff_ci'][1]:+.2f}]")
     primary = labels.get(PRIMARY, "none")
     if not base.get("suppressed"):
         pl.check_beats_persistence_margin(base["huber_model"], base["huber_persistence"], pl.PD_MARGIN_FRAC, "clock-only", "AD->PD transfer")
@@ -896,6 +924,7 @@ def run(args):
         "labels": labels, "conditions": cond,
         "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_at_edge": lam is not None and lam in (LAM_GRID[0], LAM_GRID[-1]), "lam_scores_val": lam_scores},
         "ratios": ratios, "signal": sig, "skipped": SKIPPED, "shared": shared,
+        "ndm": {"ad_k": ndm["k"], "pd_c": ndm_c["c"], "clock_minus_ndm": network},
         "nulls": {"n_null": len(nulls), "real_improvement": real_imp, "p": p, "trials": nulls,
                   "improvement_range": [float(ni.min()), float(np.median(ni)), float(ni.max())] if len(ni) else None,
                   "mean_strength_corr": float(np.mean([v["strength_corr"] for v in nulls])) if nulls else None},
