@@ -36,6 +36,11 @@ How the choice is made:
     margin, on set B only: shared verdicts under the a/k difference and "differs" verdicts under a
     shared rule must each stay at or below 5%. At weak signal most cohorts stop at the gate (the Nov 4
     2% rule, unchanged), which the verdict counts show.
+  - Signal criterion: every cohort also gets a simulated control cohort (the "hc" block, c = 0, no
+    seeded burden). The size ratio (PD-train change per year over control change per year, both on
+    the unclipped scale u = -w/3) on set-A no-progression cohorts sets r as its 95th percentile, so
+    such a cohort passes the size test at most 5% of the time; the clipped-scale value is reported
+    beside it. The direction test is the burden-slope CI. Verdicts then apply the signal check first.
   - Resuming: each cohort records a fingerprint of the settings that change its result (everything in
     the params file except the cohort counts, the margin grid, the criteria, the status and the note).
     A rerun with more cohorts reuses the cohorts already run, recomputes one of them first and stops
@@ -89,7 +94,12 @@ def code_hashes():
     return quiet_import()[1].code_sha256()
 
 
-SIM_IGNORED = ("status", "note", "cohorts", "margin_grid", "criteria", "_stage0_n")
+SIM_IGNORED = ("status", "note", "cohorts", "margin_grid", "criteria", "_stage0_n", "hc")
+
+
+def hc_sha256(P):
+    """Fingerprint of the control-cohort settings, which change only the signal records."""
+    return hashlib.sha256(json.dumps(P.get("hc"), sort_keys=True).encode()).hexdigest()
 
 
 def sim_sha256(P):
@@ -147,7 +157,8 @@ def simulate_cohort(rng, L, spec, rule, c, seed_idx, n):
     x0 = np.zeros((n, 82))
     if spec.get("baseline_mean") is not None:
         x0 = np.maximum(0.0, spec["baseline_mean"] + spec.get("baseline_sd", 0.05) * rng.randn(n, 82))
-    x0[:, seed_idx] = np.clip(0.3 + 0.05 * rng.randn(n, 1), 0.05, 0.6)
+    if spec.get("seeded", True):
+        x0[:, seed_idx] = np.clip(0.3 + 0.05 * rng.randn(n, 1), 0.05, 0.6)
     x0 = np.clip(x0, 0.0, 1.0)
     grid = np.unique(np.concatenate(times))
     noise = [rng.randn(len(t), 82) for t in times]
@@ -163,7 +174,8 @@ def simulate_cohort(rng, L, spec, rule, c, seed_idx, n):
     out = []
     for i, t in enumerate(times):
         truth = traj[np.searchsorted(grid, t), i, :]
-        out.append({"patient_id": f"SIM_{i}", "times": t, "values": np.clip(truth + sigma_x * noise[i], 0.0, 1.0)})
+        out.append({"patient_id": f"SIM_{i}", "times": t, "values": np.clip(truth + sigma_x * noise[i], 0.0, 1.0),
+                    "u": truth + sigma_x * noise[i]})
     return out
 
 
@@ -247,6 +259,24 @@ def pd_cohort(task):
     return rec
 
 
+def signal_task(task):
+    """The signal check on one cohort's PD train split against its own simulated control cohort."""
+    pl, tf, L = _W["pl"], _W["tf"], _W["L"]
+    t0 = time.time()
+    pts = simulate_cohort(np.random.RandomState(task["seed"]), L, task["spec"], task["rule"], task["c"], task["seed_idx"], task["spec"]["n_patients"])
+    tr, _, _ = pl.patient_split(len(pts), fractions=tuple(task["split"]))
+    hc = task["hc_spec"]
+    ctl = simulate_cohort(np.random.RandomState(seed_of(task["seed"], "hc")), L, hc, task["rule"], 0.0, task["seed_idx"], hc["n_controls"])
+    st = tf.signal_test(pts, tr, ctl, r=None)
+    med = st.get("median_gap")
+    s_x, _ = tf.mean_abs_change_per_year(pts, tr, "values")
+    f_x, _ = tf.mean_abs_change_per_year(ctl, range(len(ctl)), "values", max_gap=med)
+    return {"kind": "signal", "key": task["key"], "params_sha256": task["params_sha256"], "sim_sha256": task["sim_sha256"],
+            "hc_sha256": task["hc_sha256"], "size_run": st.get("size_run"), "size_ratio": st.get("size_ratio"),
+            "size_ratio_clipped": (s_x / f_x) if f_x else None, "n_controls": st.get("n_controls"),
+            "direction_ok": st.get("direction_ok"), "slope_ci": st.get("slope_ci"), "seconds": time.time() - t0}
+
+
 def wilson(k, n, z=1.96):
     if n == 0:
         return [None, None]
@@ -262,7 +292,7 @@ def verdict_of(rec, stat, margin, floor, tf):
         return "suppressed"
     e_ok = rec["E_ci"] is not None and rec["I_refit"] > floor and rec["I_refit_ci"][0] > floor
     view = {"G_ci": rec["G_ci"], "E_ci": rec["E_ci"] if e_ok else None, "E_computed": e_ok}
-    return tf.verdict(rec["gate"], view, signal_ok=None, stat=stat, margin=margin)
+    return tf.verdict(rec["gate"], view, signal_ok=rec.get("signal_ok"), stat=stat, margin=margin)
 
 
 def rate(recs, stat, margin, floor, tf, want):
@@ -271,9 +301,29 @@ def rate(recs, stat, margin, floor, tf, want):
     return {"k": k, "n": len(v), "rate": k / len(v) if v else None, "wilson95": wilson(k, len(v))}
 
 
-def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
+def signal_calibration(P, recs, sig_recs, tf):
+    """r from set-A no-progression cohorts on the unclipped scale; then each record gets signal_ok."""
+    if not sig_recs:
+        return None
+    by_key = {r["key"].rsplit("|signal", 1)[0]: r for r in sig_recs}
+    null = [by_key[r["key"]] for r in recs if r["scenario"] == "null" and r["set"] == "A" and r["key"] in by_key]
+    ratios = [g["size_ratio"] for g in null if g["size_run"]]
+    clipped = [g["size_ratio_clipped"] for g in null if g["size_ratio_clipped"] is not None]
+    r = float(np.percentile(ratios, 95)) if ratios else None
+    ok = lambda g: None if r is None or g is None else bool(g["direction_ok"] and (g["size_ratio"] >= r if g["size_run"] else True))
+    for rec in recs:
+        rec["signal_ok"] = ok(by_key.get(rec["key"]))
+    cnt = lambda xs, f: {"k": sum(bool(f(x)) for x in xs), "n": len(xs), "rate": (sum(bool(f(x)) for x in xs) / len(xs)) if xs else None}
+    return {"r": r, "rule": tf.SIGNAL_RULE, "n_controls_simulated": (P.get("hc") or {}).get("n_controls"),
+            "r_if_clipped_scale": float(np.percentile(clipped, 95)) if clipped else None,
+            "null_A": {"size_pass": cnt(null, lambda g: g["size_run"] and r is not None and g["size_ratio"] >= r),
+                       "direction_pass": cnt(null, lambda g: g["direction_ok"]), "both_pass": cnt(null, ok)}}
+
+
+def analyse(P, levels, frozen, recs, timing, hashes, params_sha, sig_recs=None):
     """Floor, rates for every statistic and margin, the choice on set A and its confirmation on set B."""
     _, tf = quiet_import()
+    signal = signal_calibration(P, recs, sig_recs, tf)
     by = {}
     for r in recs:
         by.setdefault((r["scenario"], r["level"], r["set"]), []).append(r)
@@ -314,6 +364,7 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
                 cells[f"{sc}|{ln}|{st}"] = {"n": len(rs), "mean_I_clock": float(np.mean([r["I_clock"] for r in rs])),
                                             "mean_I_refit": float(np.mean([r["I_refit"] for r in rs])), "mean_G": float(np.mean([r["G"] for r in rs])),
                                             "gate_transfer_rate": float(np.mean([r["gate"] == "transfer" for r in rs])),
+                                            "signal_pass_rate": float(np.mean([bool(r.get("signal_ok")) for r in rs])) if signal else None,
                                             "bound_hit_rate": float(np.mean([r["bound_hit"] for r in rs]))}
         detect = []
         if pick:
@@ -366,7 +417,7 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha):
             "params": P, "params_sha256": params_sha, "code_sha256": hashes,
             "e_floor": floor, "e_floor_rule": "max(0, 95th percentile of I_refit on no-progression cohorts, set A)",
             "frozen_ad": frozen, "levels": out_levels, "binding_level": P["binding_level"], "chosen": chosen,
-            "claim": claim, "plain_result": plain, "timing": timing,
+            "claim": claim, "plain_result": plain, "timing": timing, "signal": signal,
             "false_positive_check_passed": all(checks) if checks else None,
             "verdict_rules": tf.VERDICTS}
 
@@ -381,6 +432,13 @@ def write_report(rep, out):
          f"- frozen AD k,a per replicate: " + ", ".join(f"({f['k']:.4f}, {f['a']:.4f})" for f in rep["frozen_ad"]),
          f"- binding level: {rep['binding_level']}; chosen: {json.dumps(rep['chosen'])}", ""]
     L += [rep["claim"] if rep["claim"] else f"**{rep['plain_result']}**", ""]
+    sg = rep.get("signal")
+    if sg:
+        nA = sg["null_A"]
+        L += [f"Signal criterion: r = {sg['r']} on the unclipped scale ({sg['n_controls_simulated']} simulated controls; "
+              f"the clipped scale would give r = {sg['r_if_clipped_scale']}). No-progression cohorts, set A: size passes "
+              f"{nA['size_pass']['k']}/{nA['size_pass']['n']}, direction passes {nA['direction_pass']['k']}/{nA['direction_pass']['n']}, "
+              f"both {nA['both_pass']['k']}/{nA['both_pass']['n']}.", ""]
     L += [f"False-positive check at the weaker levels: {rep['false_positive_check_passed']}", ""]
     for name, lv in rep["levels"].items():
         d = lv["level"]
@@ -406,10 +464,11 @@ def write_report(rep, out):
         for g in lv["grid"]:
             L.append(f"| {g['statistic']} | {g['margin']} | {pc(g['power_A'])} | {pc(g['false_shared_A'])} | {pc(g['differs_A'])} | {pc(g['differs_mild_A'])} | "
                      f"{pc(g['power_B'])} | {pc(g['false_shared_B'])} | {pc(g['differs_B'])} | {pc(g['false_shared_mild_B'])} | {pc(g['differs_mild_B'])} |")
-        L += ["", "| cell | n | mean I_clock | mean I_refit | mean G | gate transfer | bound hits |", "|---|---|---|---|---|---|---|"]
+        L += ["", "| cell | n | mean I_clock | mean I_refit | mean G | gate transfer | signal pass | bound hits |", "|---|---|---|---|---|---|---|---|"]
         for cell, c in sorted(lv["cells"].items()):
+            sp = "" if c.get("signal_pass_rate") is None else f"{100 * c['signal_pass_rate']:.0f}%"
             L.append(f"| {cell} | {c['n']} | {100 * c['mean_I_clock']:+.2f}% | {100 * c['mean_I_refit']:+.2f}% | {c['mean_G']:+.4f} | "
-                     f"{100 * c['gate_transfer_rate']:.0f}% | {100 * c['bound_hit_rate']:.0f}% |")
+                     f"{100 * c['gate_transfer_rate']:.0f}% | {sp} | {100 * c['bound_hit_rate']:.0f}% |")
         if lv["detect"]:
             L += ["", "detection (useful but rule differs, set B, chosen statistic and margin): "
                   + ", ".join(f"x{d['multiplier']:g} {pc(d['differs_B'])}" for d in lv["detect"])]
@@ -462,6 +521,7 @@ def run(params_path, out, workers, stage0=False, overrides=None, legacy_params=N
     if P["_epochs"] != tf.EPOCHS and not SELF_TEST:
         sys.exit("[STOP] calibration must use the registered epochs")
     sim = sim_sha256(P)
+    hsha = hc_sha256(P)
     legacy = None
     if legacy_params is not None:
         LP = json.loads(Path(legacy_params).read_text())
@@ -492,6 +552,8 @@ def run(params_path, out, workers, stage0=False, overrides=None, legacy_params=N
                 or (legacy is not None and "sim_sha256" not in r and r["params_sha256"] == legacy)
             if not same:
                 sys.exit(f"[STOP] {log} holds results from params that change cohort results; use a new --out folder")
+            if r.get("kind") == "signal" and r.get("hc_sha256") != hsha:
+                sys.exit(f"[STOP] {log} holds signal records from a different hc block; use a new --out folder")
             done[r["key"]] = r
     ctx = get_context("spawn")
     with ctx.Pool(workers, initializer=_init, initargs=(L, 1)) as pool:
@@ -533,6 +595,14 @@ def run(params_path, out, workers, stage0=False, overrides=None, legacy_params=N
             if j % 10 == 0 or j == len(todo):
                 el = time.time() - t0
                 print(f"  {j}/{len(todo)} cohorts, {el / 60:.1f} min, about {el / j * (len(todo) - j) / 60:.0f} min left", flush=True)
+        sig_tasks = [] if stage0 or not P.get("hc") else [dict(t, key=t["key"] + "|signal", hc_spec=P["hc"], hc_sha256=hsha) for t in tasks]
+        sig_todo = [t for t in sig_tasks if t["key"] not in done]
+        if sig_tasks:
+            print(f"[CALIBRATE] {len(sig_tasks)} signal checks ({len(sig_tasks) - len(sig_todo)} already done)", flush=True)
+        for r in pool.imap_unordered(signal_task, sig_todo, chunksize=8):
+            done[r["key"]] = r
+            with log.open("a") as f:
+                f.write(json.dumps(r) + "\n")
     if stage0:
         full = build_tasks(P, levels, frozen, params_sha, seed_pd)
         per = float(np.mean(secs))
@@ -543,7 +613,8 @@ def run(params_path, out, workers, stage0=False, overrides=None, legacy_params=N
     recs = [done[t["key"]] for t in tasks]
     timing = {"pd_cohorts": len(recs), "pd_seconds_mean": float(np.mean([r["seconds"] for r in recs])), "workers": workers,
               "wall_hours": (time.time() - t_wall) / 3600, "reused_cohorts": len(reused), "reuse_check": reuse_check}
-    rep = analyse(P, levels, [{"k": k, "a": a} for k, a in frozen], recs, timing, hashes, params_sha)
+    sig_recs = [done[t["key"]] for t in sig_tasks]
+    rep = analyse(P, levels, [{"k": k, "a": a} for k, a in frozen], recs, timing, hashes, params_sha, sig_recs)
     write_report(rep, out)
     print(f"\n[CALIBRATE] wrote {out / REPORT_NAME} and calibration_report.md")
     print(f"  chosen: {json.dumps(rep['chosen'])}; E floor {rep['e_floor']:.4f}")
@@ -561,6 +632,7 @@ def self_test():
     P.update(status="self-test", pilot_n=40, n_ad_replicates=1,
              cohorts={"A": 2, "B": 2, "null_A": 2, "mild_B": 2, "mild_A": 2, "detect_B": 0, "check_B": 2},
              levels=[{"name": "strong", "c": 1.0}, {"name": "weak", "c": 0.1}], binding_level="strong")
+    P["hc"] = dict(P["hc"], n_controls=30)
     P["pd"] = dict(P["pd"], n_patients=70)
     P["ad"] = dict(P["ad"], n_patients=70)
     with tempfile.TemporaryDirectory() as tmp:
@@ -577,6 +649,8 @@ def self_test():
                 assert 0.0 <= g[key]["rate"] <= 1.0, f"rate outside [0, 1]: {key}"
         assert rep["e_floor"] >= 0.0 and (rep["chosen"] is None) == (rep["plain_result"] is not None)
         assert rep["chosen"] is None, "a 2-cohort grid produced a registrable choice; min_confirm_n is not enforced"
+        sg = rep["signal"]
+        assert sg is not None and sg["r"] is not None and sg["null_A"]["both_pass"]["n"] == 2, "no signal calibration"
         weak = rep["levels"]["weak"]
         assert weak["pick"] is None and weak["role"].startswith("false-positive check"), "a weak level made its own choice"
         assert sum(c["n"] for k, c in weak["cells"].items() if k.endswith("|weak|A")) == 0, "a weak level ran set-A cohorts"
@@ -599,6 +673,13 @@ def self_test():
             rep3 = run(pp, Path(tmp) / "out", workers=2, overrides={"epochs": 10})
         assert rep3["timing"]["reused_cohorts"] == rep["timing"]["pd_cohorts"] and rep3["timing"]["reuse_check"], "more cohorts did not reuse the old ones"
         assert rep3["timing"]["pd_cohorts"] == rep["timing"]["pd_cohorts"] + 1, "the extra cohort was not run"
+        pp.write_text(json.dumps(dict(P3, hc=dict(P3["hc"], noise_sigma_w=0.1))))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                run(pp, Path(tmp) / "out", workers=2, overrides={"epochs": 10})
+            raise AssertionError("signal records reused after the hc block changed")
+        except SystemExit as e:
+            assert "different hc block" in str(e), e
         pp.write_text(json.dumps(dict(P3, split=[0.6, 0.2])))
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -609,7 +690,7 @@ def self_test():
         text = (Path(tmp) / "out" / "calibration_report.md").read_text() + (Path(tmp) / "out" / REPORT_NAME).read_text()
         assert not scan(text), "id-like text in the calibration report"
     return (f"tiny grid ran, rates valid, code hashes recorded, a cohort reproduces, no choice from a tiny grid, "
-            f"the weak level only checks (set B, no choice), more cohorts reuse the old ones, changed settings refuse reuse, no ids in the report")
+            f"the weak level only checks (set B, no choice), more cohorts reuse the old ones, changed settings refuse reuse, signal r calibrated (a changed hc block refuses reuse), no ids in the report")
 
 
 if __name__ == "__main__":

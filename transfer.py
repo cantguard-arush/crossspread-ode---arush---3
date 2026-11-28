@@ -74,7 +74,17 @@ VERDICTS = {
     "inconclusive (interval)": "gate label transfer, and the interval touches or straddles the margin, or E is withheld at its floor",
 }
 NOT_REGISTERED = "transfer (shared-rule criterion not registered)"
-SIGNAL_CRITERION = None
+SIGNAL_RULE = {
+    "size": "PD-train mean |du| per year >= r x the same statistic on healthy controls, on the UNCLIPPED scale u = -w / 3, "
+            "using control intervals no longer than the PD-train median interval",
+    "size_scale": "unclipped u = -w / Z_CAP for PD and controls, so regions held at 0 by the clip do not shrink the control noise floor",
+    "direction": "PD-train mean per-patient burden slope (sum of x over regions, last minus first scan, over follow-up) "
+                 "has a patient-bootstrap 95% CI lower bound above 0 (B = 2000, seed 42)",
+    "pass": "both tests; with fewer than min_controls controls the size test is not run and the direction test decides",
+    "min_controls": 30,
+    "r_rule": "95th percentile of the size ratio on simulated no-progression PD cohorts paired with simulated controls, "
+              "same unclipped scale (calibrate.py, set A), so such a cohort passes the size test at most 5% of the time",
+}
 CALIBRATED_CODE = ("transfer.py", "pipeline.py", "calibrate.py")
 SKIPPED = {
     "euclidean_kernel_null": "skipped: no region centroids in config",
@@ -453,6 +463,43 @@ def signal_check(pts, idx, split_name):
 TRAIN_CHECK_FRACTIONS = (0.40, 0.20)
 
 
+def mean_abs_change_per_year(pts, idx, key="values", max_gap=None):
+    """Mean over consecutive-scan pairs and regions of |change| / gap, and how many patients had a pair."""
+    vals, n_pat = [], 0
+    for i in idx:
+        p = pts[i]
+        g = np.diff(p["times"])
+        keep = g <= max_gap + 1e-9 if max_gap is not None else np.ones(len(g), dtype=bool)
+        if keep.any():
+            n_pat += 1
+            vals.append((np.abs(np.diff(p[key], axis=0))[keep] / g[keep][:, None]).ravel())
+    return (float(np.concatenate(vals).mean()) if vals else None), n_pat
+
+
+def signal_test(pts, idx, controls, r=None, min_controls=SIGNAL_RULE["min_controls"]):
+    """The registered signal criterion on PD train only (SIGNAL_RULE). Size: unclipped change per year
+    against healthy controls; direction: burden slope CI above 0. ok is None when r is not registered."""
+    out = {"n_patients": len(idx), "r": r, "min_controls": min_controls}
+    if len(idx) < MIN_CELL:
+        return dict(out, suppressed=True, ok=None)
+    med = float(np.median(np.concatenate([np.diff(pts[i]["times"]) for i in idx])))
+    has_u = all("u" in pts[i] for i in idx) and all("u" in c for c in controls)
+    key = "u" if has_u else "values"
+    s, _ = mean_abs_change_per_year(pts, idx, key)
+    f, n_hc = mean_abs_change_per_year(controls, range(len(controls)), key, max_gap=med) if controls else (None, 0)
+    size_run = n_hc >= min_controls and f is not None and f > 0
+    ratio = s / f if size_run else None
+    slope = np.array([(pts[i]["values"][-1].sum() - pts[i]["values"][0].sum()) / (pts[i]["times"][-1] - pts[i]["times"][0]) for i in idx])
+    boot = slope[boot_idx(len(slope))].mean(axis=1)
+    lo, hi = (float(v) for v in np.percentile(boot, [(1 - CI_LEVEL) / 2 * 100, (1 + CI_LEVEL) / 2 * 100]))
+    direction_ok = lo > 0
+    size_ok = (ratio >= r) if (size_run and r is not None) else None
+    ok = None if r is None else (direction_ok and (size_ok if size_run else True))
+    return dict(out, scale=key, median_gap=med, pd_change_per_year=s, control_change_per_year=f, n_controls=n_hc,
+                size_run=size_run, size_ratio=ratio, size_ok=size_ok, slope_mean=float(slope.mean()), slope_ci=[lo, hi],
+                direction_ok=direction_ok, ok=ok)
+
+
 def coarse(vals, step, cap=None):
     """Distribution of vals rounded to `step` (capped at `cap`), as calibration values/probs. A bin with
     fewer than MIN_CELL entries is merged into its nearest bin, so no small count is printed."""
@@ -535,13 +582,17 @@ def train_checks(args, hc_path=None):
     out["hc_noise"] = None
     if hc_path is not None and Path(hc_path).exists():
         med = (out["pd_train40"].get("gap_quantiles_10_25_50_75_90") or [None] * 5)[2]
+        hc_pts = load_ppmi(Path(hc_path), gt["region_order"], "PPMI healthy controls")
+        out["hc_all"] = describe(hc_pts, range(len(hc_pts)))
         out["hc_noise"] = {"all_gaps": hc_noise(hc_path, gt["region_order"]),
                            "gaps_up_to_pd_median": hc_noise(hc_path, gt["region_order"], max_gap=med) if med else None}
     print("\n[TRAIN CHECKS] descriptors only: PD = first 40% of the permutation (train under 40/20/40 and 70/15/15), "
           "AD = its train split. No model fit, no PD test patient, no per-patient value.")
     print(f"  PD patients {n} (train40 {len(tr40)}), AD patients {len(ad)} (train {len(ad_tr)})")
-    for name in ("pd_train40", "ad_train"):
-        d = out[name]
+    for name in ("pd_train40", "ad_train", "hc_all"):
+        d = out.get(name)
+        if d is None:
+            continue
         if d.get("suppressed"):
             print(f"  {name}: fewer than {MIN_CELL} patients, suppressed")
             continue
@@ -664,6 +715,15 @@ def code_sha256():
     return {name: file_sha256_lf(here / name) for name in CALIBRATED_CODE}
 
 
+def signal_spec(args):
+    """The registered signal criterion: SIGNAL_RULE with the ratio r from the calibration report."""
+    cal = load_calibration(getattr(args, "calibration", None))
+    sig = (cal["report"].get("signal") or {}) if cal else {}
+    if sig.get("r") is None:
+        return None
+    return dict(SIGNAL_RULE, r=sig["r"], calibration_report_sha256=file_sha256_lf(cal["path"]))
+
+
 def shared_rule_spec(args):
     """The registered shared-rule settings, taken from the calibration report given by --calibration."""
     cal = load_calibration(getattr(args, "calibration", None))
@@ -727,7 +787,7 @@ def prereg_spec(args):
         "verdicts": VERDICTS,
         "verdict_order": "signal check, then the gate categories, then (gate transfer only) the shared-rule interval",
         "shared_rule": shared_rule_spec(args),
-        "signal_criterion": SIGNAL_CRITERION,
+        "signal_criterion": signal_spec(args),
         "ad_indomain_reference": {"value": pl.AD_INDOMAIN_REF, "note": "reference only, not a threshold"},
         "primary_metric": "t>0 Huber improvement over persistence, paired patient bootstrap, percentile CI",
         "primary_condition": PRIMARY,
@@ -802,9 +862,14 @@ def gate(spec, path):
 
 
 def load_ppmi(path, region_order, label="PPMI PD"):
+    """PPMI patients on the model scale x = clip(-w, 0, 3) / 3, each also carrying the unclipped
+    u = -w / 3 used only by the signal size test."""
     assert path.exists(), f"{path.name} not found -- run prep_ppmi.py first"
     _, raw = pl.load_atrophy(path, "PD", region_order)
     pts, _ = pl.atrophy_score_normalize_patients(raw, label)
+    assert [p["patient_id"] for p in pts] == [q["patient_id"] for q in raw], "patient order changed in the transform"
+    for p, q in zip(pts, raw):
+        p["u"] = -np.asarray(q["values"], dtype=float) / pl.Z_CAP
     return pts
 
 
@@ -879,6 +944,7 @@ def write_summary(summary, results_dir):
                   "- suppressed" if net.get("suppressed") else
                   f"- I_clock {100 * net['I_a']:+.2f}% minus I_ndm_clock {100 * net['I_b']:+.2f}% = {100 * net['diff']:+.2f} points "
                   f"[{100 * net['diff_ci'][0]:+.2f}, {100 * net['diff_ci'][1]:+.2f}]"]
+    lines += ["", "## Signal test (PD train only)", "", f"- {json.dumps(summary.get('signal_test'))}"]
     lines += ["", "## PD signal check", "", f"- {json.dumps(summary['signal'])}", "", "## Skipped", ""] + [f"- {key}: {val}" for key, val in SKIPPED.items()]
     (results_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
@@ -993,8 +1059,21 @@ def run(args):
     primary = labels.get(PRIMARY, "none")
     if not base.get("suppressed"):
         pl.check_beats_persistence_margin(base["huber_model"], base["huber_persistence"], pl.PD_MARGIN_FRAC, "clock-only", "AD->PD transfer")
-    final = verdict(primary, shared, signal_ok=None, stat=stat, margin=margin)
-    print("\n[SIGNAL] no signal criterion registered yet, so the inconclusive (signal) path is not applied")
+    controls = []
+    hc_file = pl.REAL_DIR / HC_PPMI_NAME
+    if args.pd_source in PD_FILES and hc_file.exists():
+        controls = load_ppmi(hc_file, gt["region_order"], "PPMI healthy controls (signal noise floor)")
+    r_sig = ((cal["report"].get("signal") or {}).get("r")) if cal else None
+    stest = signal_test(pdp, pd_tr, controls, r=r_sig)
+    final = verdict(primary, shared, signal_ok=stest["ok"], stat=stat, margin=margin)
+    print("\n[SIGNAL TEST -- PD train only; registered rule: size on unclipped u = -w/3 against healthy controls, and direction]")
+    if stest.get("suppressed"):
+        print(f"  PD train has fewer than {MIN_CELL} patients: suppressed")
+    else:
+        size = (f"size ratio {stest['size_ratio']:.3f} vs r {r_sig} ({stest['n_controls']} controls, gaps up to {stest['median_gap']:.2f} y)"
+                if stest["size_run"] else f"size test not run: {stest['n_controls']} controls (< {stest['min_controls']}); direction decides")
+        print(f"  {size}; burden slope {stest['slope_mean']:+.4f}/yr CI [{stest['slope_ci'][0]:+.4f}, {stest['slope_ci'][1]:+.4f}]; "
+              f"signal ok: {stest['ok'] if r_sig is not None else 'not registered (no signal r in the calibration report)'}")
     print(f"\n[PRE-REGISTERED VERDICT] primary={PRIMARY}: gate {primary.upper()} -> {final.upper()} "
           f"(AD in-domain reference {100 * pl.AD_INDOMAIN_REF:.1f}%, reference only)")
     print(f"  meaning: {VERDICTS.get(final, 'gate passed; rule identity is not assessed without a registered criterion')}")
@@ -1003,7 +1082,8 @@ def run(args):
         print(f"  claim: {claim}")
     summary = {
         "primary_condition": PRIMARY, "primary_label": primary, "gate_label": primary, "verdict": final,
-        "shared_rule": {"statistic": stat, "margin": margin, "e_floor": shared.get("E_floor"), "signal_ok": None,
+        "signal_test": stest,
+        "shared_rule": {"statistic": stat, "margin": margin, "e_floor": shared.get("E_floor"), "signal_ok": stest["ok"],
                         "calibration": Path(cal["path"]).name if cal else None, "claim": claim},
         "labels": labels, "conditions": cond,
         "fits": {"ad": adf, "pd_refit": pdf, "clock": clk, "lam": lam, "lam_at_edge": lam is not None and lam in (LAM_GRID[0], LAM_GRID[-1]), "lam_scores_val": lam_scores},

@@ -1,6 +1,6 @@
 {
  "status": "placeholder",
- "note": "Placeholder values copied from the synthetic generator (config/ground_truth_params.json). Replace the ad and pd blocks, true_rule, split and levels with train-only aggregates from the real workspace before the final run. Values computed from scan values (noise, zero share, change size) must come from PD train or healthy controls only. In the final run the binding level (where the margin is chosen) is the level matched to the PD-train descriptors, not c = 1.0.",
+ "note": "Placeholder values copied from the synthetic generator (config/ground_truth_params.json). Replace the ad and pd blocks, true_rule, split and levels with train-only aggregates from the real workspace before the final run. Values computed from scan values (noise, zero share, change size) must come from PD train or healthy controls only. In the final run the binding level (where the margin is chosen) is the level matched to the PD-train descriptors, not c = 1.0. The hc block (simulated healthy controls for the signal ratio r) comes from the --train-checks hc_all and hc_noise descriptors.",
  "seed": 20261123,
  "connectome": "synthetic",
  "true_rule": {"k": 0.80, "a": 0.70},
@@ -8,6 +8,8 @@
         "noise_sigma_w": 0.06, "sigma_k": 0.1, "sigma_a": 0.1, "speed_log_sd": 0.0, "baseline_mean": null, "c": 1.0, "seeds": null},
  "pd": {"n_patients": 100, "scans": {"values": [4], "probs": [1.0]}, "gap_years": {"values": [1.0], "probs": [1.0]},
         "noise_sigma_w": 0.06, "sigma_k": 0.1, "sigma_a": 0.1, "speed_log_sd": 0.0, "baseline_mean": null, "seeds": null},
+ "hc": {"n_controls": 100, "scans": {"values": [4], "probs": [1.0]}, "gap_years": {"values": [1.0], "probs": [1.0]},
+        "noise_sigma_w": 0.06, "sigma_k": 0.0, "sigma_a": 0.0, "speed_log_sd": 0.0, "baseline_mean": null, "seeded": false},
  "split": [0.70, 0.15],
  "levels": [
   {"name": "weakest", "target_I": 0.02},

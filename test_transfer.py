@@ -157,8 +157,8 @@ def test_prep_manifests():
             prep_oasis.write_manifest(p, "prep_ppmi.py", {"covariates": covs, "icv": icv}, [src])
         (tmp / "connectome_82region.csv").write_text("stub\n")
         args = Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1, calibration=stub_calibration(tmp))
-        old_dir, old_sig, old_git = pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems
-        pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems = tmp, {"stub": "test only"}, lambda *a, **kw: []
+        old_dir, old_git = pl.REAL_DIR, tf.git_rule_problems
+        pl.REAL_DIR, tf.git_rule_problems = tmp, lambda *a, **kw: []
         try:
             reg = tmp / "prereg.json"
             spec = tf.prereg_spec(args)
@@ -180,7 +180,7 @@ def test_prep_manifests():
             (tmp / "connectome_82region.csv").unlink()
             assert "input file missing: connectome" in tf.registration_problems(tf.prereg_spec(args))
         finally:
-            pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems = old_dir, old_sig, old_git
+            pl.REAL_DIR, tf.git_rule_problems = old_dir, old_git
     return ("manifest hashes match the files; rule file records covariates and icv; refuses missing manifest, changed convention, "
             "--icv, a data file changed after its manifest, and a missing input file")
 
@@ -188,7 +188,7 @@ def test_prep_manifests():
 def stub_calibration(tmp, **change):
     """A final calibration report that chose G at margin 0.03, with the current code hashes (test only)."""
     rep = dict({"status": "final", "chosen": {"statistic": "G", "margin": 0.03}, "e_floor": 0.01, "params_sha256": "p" * 64,
-                "code_sha256": tf.code_sha256(), "claim": "stub claim", "plain_result": None}, **change)
+                "code_sha256": tf.code_sha256(), "claim": "stub claim", "plain_result": None, "signal": {"r": 1.2}}, **change)
     path = Path(tmp) / "calibration_report.json"
     path.write_text(json.dumps(rep))
     return path
@@ -268,7 +268,7 @@ def test_registration_requirements():
     syn = tf.prereg_spec(Namespace(ad_source="synthetic", pd_source="synthetic", n_null=1, n_refit=1))
     assert tf.registration_problems(syn) == [] and syn["shared_rule"] is None and syn["signal_criterion"] is None
     assert "gate_rule" in syn and "rule" not in syn and syn["verdicts"] == tf.VERDICTS
-    old_dir, old_sig = pl.REAL_DIR, tf.SIGNAL_CRITERION
+    old_dir = pl.REAL_DIR
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         src = tmp / "in.csv"
@@ -277,7 +277,7 @@ def test_registration_requirements():
             pd.DataFrame({"patient_id": ["x"], "time_years": [0.0]}).to_csv(tmp / name, index=False)
             prep_oasis.write_manifest(tmp / name, script, {"covariates": ["age_at_scan", "sex"], "icv": False}, [src])
         (tmp / "connectome_82region.csv").write_text("stub\n")
-        cal = stub_calibration(tmp)
+        cal = stub_calibration(tmp, signal=None)
         old_git = tf.git_rule_problems
         pl.REAL_DIR, tf.git_rule_problems = tmp, lambda *a, **kw: []
         try:
@@ -290,24 +290,25 @@ def test_registration_requirements():
                                  (dict(chosen=None, plain_result="cannot separate"), "chose no statistic and margin")):
                 stub_calibration(tmp, **change)
                 assert any(want in p for p in probs()), f"not refused: {want}"
-            stub_calibration(tmp)
+            stub_calibration(tmp, signal=None)
             spec = tf.prereg_spec(args())
             assert (spec["shared_rule"]["statistic"], spec["shared_rule"]["margin"], spec["shared_rule"]["e_floor"]) == ("G", 0.03, 0.01)
             reg = tmp / "prereg.json"
             assert quiet(tf.write_prereg, spec, reg) == 1 and not reg.exists(), "registered without a signal criterion"
-            tf.SIGNAL_CRITERION = {"stub": "test only"}
+            stub_calibration(tmp)
             spec = tf.prereg_spec(args())
+            assert spec["signal_criterion"]["r"] == 1.2 and spec["signal_criterion"]["size_scale"].startswith("unclipped")
             assert quiet(tf.write_prereg, spec, reg) == 0 and quiet(tf.gate, spec, reg), "a complete real spec was refused"
             stub_calibration(tmp, e_floor=0.02)
             assert "shared_rule" in tf.mismatched_keys(tf.prereg_spec(args()), json.loads(reg.read_text()))
             assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "gate passed after the calibration report changed"
-            stub_calibration(tmp)
-            tf.SIGNAL_CRITERION = old_sig
+            stub_calibration(tmp, signal=None)
             assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "gate passed with the signal criterion removed"
-            tf.SIGNAL_CRITERION, tf.git_rule_problems = {"stub": "test only"}, old_git
+            stub_calibration(tmp)
+            tf.git_rule_problems = old_git
             assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "real-data gate passed with the rule file outside the repository"
         finally:
-            pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems = old_dir, old_sig, old_git
+            pl.REAL_DIR, tf.git_rule_problems = old_dir, old_git
     return ("synthetic needs no calibration; real refuses without a report, a final status, a chosen margin, current code "
             "and a signal criterion; a changed report fails the gate")
 
@@ -414,6 +415,52 @@ def test_hc_source():
         finally:
             pl.REAL_DIR = old_dir
     return "ppmi-hc loads the control export with the PD transform; its manifest and data hash are its own, so it needs its own rule file"
+
+
+def fake_cohort(rng, n, w_mean, slope, noise_w=0.06, scans=4):
+    """Fake w-score cohort: per-region level ~ N(w_mean, 0.3), w falls by `slope` per year, noise in w.
+    Returns x = clip(-w, 0, 3) / 3 and the unclipped u = -w / 3."""
+    t = np.arange(scans, dtype=float)
+    out = []
+    for i in range(n):
+        level = rng.normal(w_mean, 0.3, 82)
+        w = level[None, :] - slope * t[:, None] + rng.normal(0, noise_w, (scans, 82))
+        out.append({"patient_id": f"FAKE_{i}", "times": t, "values": np.clip(-w, 0, pl.Z_CAP) / pl.Z_CAP, "u": -w / pl.Z_CAP})
+    return out
+
+
+def test_signal_test():
+    rng = np.random.RandomState(11)
+    n_pd, n_hc, reps = 40, 40, 300
+    idx = list(range(n_pd))
+    def ratio(pd_c, hc_c, key):
+        f = tf.mean_abs_change_per_year(hc_c, range(len(hc_c)), key, max_gap=1.0)[0]
+        return tf.mean_abs_change_per_year(pd_c, idx, key)[0] / f if f > 0 else float("inf")
+    # r calibrated with a mismatched generator: PD and controls at the same level
+    cal = [(fake_cohort(rng, n_pd, 0.0, 0.0), fake_cohort(rng, n_hc, 0.0, 0.0)) for _ in range(reps)]
+    r_u = float(np.percentile([ratio(a, b, "u") for a, b in cal], 95))
+    r_x = float(np.percentile([ratio(a, b, "values") for a, b in cal], 95))
+    # reality: controls sit near zero (mostly clipped), no-progression PD sits above zero
+    real = [(fake_cohort(rng, n_pd, -1.0, 0.0), fake_cohort(rng, n_hc, 1.0, 0.0)) for _ in range(reps)]
+    pass_u = np.mean([ratio(a, b, "u") >= r_u for a, b in real])
+    pass_x = np.mean([ratio(a, b, "values") >= r_x for a, b in real])
+    k = int(round(pass_u * reps))
+    lo = (lambda p, n, z=1.96: (p + z * z / (2 * n) - z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n))(pass_u, reps)
+    assert lo <= 0.05 and pass_u <= 0.08, f"no-progression PD passed the unclipped size test {k}/{reps} times"
+    assert pass_x > 0.5, f"the clipped scale did not show the zero-floor problem ({pass_x:.2f})"
+    # the full signal_test: a no-progression cohort fails, a progressing one passes, few controls -> direction only
+    pd0, pd1, hc = fake_cohort(rng, n_pd, -1.0, 0.0), fake_cohort(rng, n_pd, -1.0, 0.05), fake_cohort(rng, n_hc, 1.0, 0.0)
+    st0, st1 = tf.signal_test(pd0, idx, hc, r=r_u), tf.signal_test(pd1, idx, hc, r=r_u)
+    assert st0["scale"] == "u" and st0["ok"] is False and st1["ok"] is True and st1["size_ok"] and st1["direction_ok"], (st0, st1)
+    win = quiet(pl.filter_pd_window, pd1, 1.5)
+    assert all(len(q["u"]) == len(q["times"]) == 2 and np.array_equal(q["u"], p0["u"][:2]) for q, p0 in zip(win, pd1)), "window filter lost u"
+    few = tf.signal_test(pd1, idx, hc[:10], r=r_u)
+    assert few["size_run"] is False and few["ok"] is True, few
+    assert tf.signal_test(pd1, idx, hc, r=None)["ok"] is None, "signal decided without a registered r"
+    moved = [p if i in idx[:20] else dict(p, values=p["values"] * 0, u=p["u"] * 0) for i, p in enumerate(pd1)]
+    assert tf.signal_test(moved, idx[:20], hc, r=r_u) == tf.signal_test(pd1, idx[:20], hc, r=r_u), "used patients outside idx"
+    return (f"r calibrated on a mismatched generator: unclipped r={r_u:.3f} lets no-progression PD pass {k}/{reps} with controls "
+            f"near zero; the clipped scale would let {100 * pass_x:.0f}% pass; progressing PD passes; <30 controls -> direction only")
 
 
 def test_r_change():
@@ -644,7 +691,7 @@ def test_default_run_identical():
 
 
 TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_shared_stats, test_verdict, test_registration_requirements,
-         test_rule_file_tracking, test_train_checks, test_hc_source, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
+         test_rule_file_tracking, test_train_checks, test_hc_source, test_signal_test, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_same_rule_control, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":

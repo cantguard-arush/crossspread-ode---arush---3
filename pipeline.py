@@ -129,7 +129,10 @@ def filter_pd_window(patients, max_years):
             patients_removed += 1
             scans_removed += int(keep.sum())
             continue
-        kept.append({"patient_id": p["patient_id"], "times": p["times"][keep], "values": p["values"][keep]})
+        q = {"patient_id": p["patient_id"], "times": p["times"][keep], "values": p["values"][keep]}
+        if "u" in p:
+            q["u"] = p["u"][keep]
+        kept.append(q)
     print(f"  [PD WINDOW] scans within {max_years} years of each patient's first retained scan: "
           f"removed {scans_removed} scans and {patients_removed} patients (fewer than 2 scans left), "
           f"{len(kept)} patients remain")
