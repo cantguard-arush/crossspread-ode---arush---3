@@ -11,16 +11,17 @@ Updated every session. Synthetic work only unless a line says otherwise; real-da
 - Both controls against that report (`test_transfer.py`): the different-rule fixture returns "useful but rule differs" (G +0.0933 [+0.0570, +0.1197]); a planted same-rule cohort returns "shared rule supported" (G +0.0003 [-0.0006, +0.0014]). Each asserts only when the calibration gives that verdict at least 99% of the time in the matching cell.
 - `--train-checks` (`93a66b8`): train-only descriptors and healthy-control noise for the final calibration.
 - NDM arms and the growth-term readout (`3037c1a`). On the fixture, ndm_clock gains +1.38% and the growth term +68.91 points.
+- Full suite on `4af4332`: 20 of 20 passed; pushed to GitHub `main`.
+- PPMI healthy-control source `--pd-source ppmi-hc` for the negative-control run, with its own manifest and rule file.
 - Gate coverage and tracked rule file (`1431d0b`): constants, library versions, code and input hashes in the rule file; real evaluation needs `prereg/prereg.json` committed, pushed and unchanged.
 
 **Next**
 - Healthy-control signal criterion with the "inconclusive (signal)" path: proposal waiting for Shaunak's approval (not built).
-- PPMI healthy-control source for the negative-control transfer run (W6e), before the code freeze.
 - Code freeze, then the real steps in `RUN_SHEET.md` (counts, train checks), then the final calibration on those descriptors, then both controls re-run with the final margin.
 
 **Waiting on Shaunak / Arush**
 - Real PPMI counts and train-only descriptors.
-- Arush: date addendum 2 (items 1-13) and tell Dr. Raj about the amendment before the rule file is written.
+- Arush: date addendum 2 (items 1-14) and tell Dr. Raj about the amendment before the rule file is written.
 - Q4 (independent timestamp, repo privacy), Q5 (real-run workspace location).
 - Rule file: not written.
 

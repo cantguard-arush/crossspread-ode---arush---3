@@ -68,3 +68,4 @@ It fits no model and touches no PD test patient. PD descriptors come from the fi
 - Final calibration on the pasted descriptors (Claude builds the params file; you run `calibrate.py`).
 - Rule file (`--write-prereg --prereg-path prereg/prereg.json`), commit, push, `git fetch`. Not to be written until the remaining addendum-2 items are done and the addendum is dated. A real evaluation run refuses unless the rule file is committed, pushed and unchanged, and the analysis code has no uncommitted changes.
 - The transfer run itself.
+- The negative control: the same run with `--pd-source ppmi-hc` (PPMI healthy controls with 2+ scans, from step 2's `--export-controls`), with its own rule file (for example `prereg/prereg_hc.json`). Expected: no transfer.
