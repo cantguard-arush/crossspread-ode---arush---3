@@ -155,9 +155,10 @@ def test_prep_manifests():
             p = tmp / name
             pd.DataFrame({"patient_id": ["z"], "time_years": [0.0]}).to_csv(p, index=False)
             prep_oasis.write_manifest(p, "prep_ppmi.py", {"covariates": covs, "icv": icv}, [src])
+        (tmp / "connectome_82region.csv").write_text("stub\n")
         args = Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1, calibration=stub_calibration(tmp))
-        old_dir, old_sig = pl.REAL_DIR, tf.SIGNAL_CRITERION
-        pl.REAL_DIR, tf.SIGNAL_CRITERION = tmp, {"stub": "test only"}
+        old_dir, old_sig, old_git = pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems
+        pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems = tmp, {"stub": "test only"}, lambda *a, **kw: []
         try:
             reg = tmp / "prereg.json"
             spec = tf.prereg_spec(args)
@@ -170,9 +171,18 @@ def test_prep_manifests():
             assert not quiet(tf.gate, tf.prereg_spec(args), reg), "gate passed after the PD covariate convention changed"
             prep_oasis.write_manifest(tmp / tf.PPMI_PD_NAME, "prep_ppmi.py", {"covariates": ["age_at_scan", "sex", "icv"], "icv": True}, [src])
             assert quiet(tf.write_prereg, tf.prereg_spec(args), tmp / "icv.json") == 1, "an --icv build was registrable"
+            prep_oasis.write_manifest(tmp / tf.PPMI_PD_NAME, "prep_ppmi.py", {"covariates": ["age_at_scan", "sex"], "icv": False}, [src])
+            assert quiet(tf.write_prereg, tf.prereg_spec(args), tmp / "again.json") == 0
+            with open(out, "a") as f:
+                f.write("z,2.0\n")
+            probs = tf.registration_problems(tf.prereg_spec(args))
+            assert any("ad file changed after its prep manifest" in q for q in probs), probs
+            (tmp / "connectome_82region.csv").unlink()
+            assert "input file missing: connectome" in tf.registration_problems(tf.prereg_spec(args))
         finally:
-            pl.REAL_DIR, tf.SIGNAL_CRITERION = old_dir, old_sig
-    return "manifest hashes match the files; rule file records covariates and icv; refuses missing manifest, changed convention and --icv"
+            pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems = old_dir, old_sig, old_git
+    return ("manifest hashes match the files; rule file records covariates and icv; refuses missing manifest, changed convention, "
+            "--icv, a data file changed after its manifest, and a missing input file")
 
 
 def stub_calibration(tmp, **change):
@@ -266,8 +276,10 @@ def test_registration_requirements():
         for name, script in (("Ad_atrophy_ADNI.csv", "prep_adni.py"), (tf.PPMI_PD_NAME, "prep_ppmi.py")):
             pd.DataFrame({"patient_id": ["x"], "time_years": [0.0]}).to_csv(tmp / name, index=False)
             prep_oasis.write_manifest(tmp / name, script, {"covariates": ["age_at_scan", "sex"], "icv": False}, [src])
+        (tmp / "connectome_82region.csv").write_text("stub\n")
         cal = stub_calibration(tmp)
-        pl.REAL_DIR = tmp
+        old_git = tf.git_rule_problems
+        pl.REAL_DIR, tf.git_rule_problems = tmp, lambda *a, **kw: []
         try:
             args = lambda path=cal: Namespace(ad_source="adni", pd_source="ppmi", n_null=1, n_refit=1, calibration=path)
             probs = lambda: tf.registration_problems(tf.prereg_spec(args()))
@@ -292,8 +304,10 @@ def test_registration_requirements():
             stub_calibration(tmp)
             tf.SIGNAL_CRITERION = old_sig
             assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "gate passed with the signal criterion removed"
+            tf.SIGNAL_CRITERION, tf.git_rule_problems = {"stub": "test only"}, old_git
+            assert not quiet(tf.gate, tf.prereg_spec(args()), reg), "real-data gate passed with the rule file outside the repository"
         finally:
-            pl.REAL_DIR, tf.SIGNAL_CRITERION = old_dir, old_sig
+            pl.REAL_DIR, tf.SIGNAL_CRITERION, tf.git_rule_problems = old_dir, old_sig, old_git
     return ("synthetic needs no calibration; real refuses without a report, a final status, a chosen margin, current code "
             "and a signal criterion; a changed report fails the gate")
 
@@ -321,7 +335,8 @@ def test_gate():
         assert "clinical" not in reg and reg["split_fractions"] == {"ad": [0.7, 0.15], "pd": [0.7, 0.15]}
         changes = (("margin_frac", 0.03), ("n_null", 5), ("seed", 1), ("primary_condition", "zero_shot"), ("split_fractions", {"ad": [0.7, 0.15], "pd": [0.4, 0.2]}),
                    ("pd_max_years", 3.0), ("gate_rule", {"transfer": "any gain"}), ("verdicts", {}), ("verdict_order", "gate first"),
-                   ("shared_rule", {"statistic": "G", "margin": 0.5}), ("signal_criterion", "any"))
+                   ("shared_rule", {"statistic": "G", "margin": 0.5}), ("signal_criterion", "any"), ("constants", {}),
+                   ("library_versions", {}), ("code_sha256", {}), ("data_sha256", {}), ("comparisons", []))
         for key, val in changes:
             bad = dict(reg, **{key: val})
             p.write_text(json.dumps(bad))
@@ -329,7 +344,43 @@ def test_gate():
         before = p.read_text()
         assert quiet(tf.write_prereg, spec, p) == 1 and p.read_text() == before, "prereg.json overwritten"
     assert reg["pd_max_years"] is None and reg["prep_manifests"] is None, "synthetic spec should record no max years and no manifests"
+    assert reg["code_sha256"] == tf.code_sha256() and all(reg["data_sha256"].values()) and reg["constants"]["huber_delta"] == pl.HUBER_DELTA
     return f"refuses missing, refuses {len(changes)} single-field changes, never overwrites, accepts match"
+
+
+def test_rule_file_tracking():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        repo, remote = tmp / "repo", tmp / "remote.git"
+        repo.mkdir()
+        git = lambda *a, cwd=repo: subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *a],
+                                                  cwd=cwd, capture_output=True, text=True, check=True)
+        git("init", "-q")
+        (repo / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "code")
+        rule = repo / "prereg" / "prereg.json"
+        rule.parent.mkdir()
+        rule.write_text("{}\n")
+        probs = lambda path=rule: tf.git_rule_problems(path, files=("a.py",), cwd=repo)
+        assert probs() == ["the rule file is not committed"], probs()
+        git("add", "prereg/prereg.json")
+        git("commit", "-q", "-m", "rule")
+        assert any("no remote-tracking branch" in q for q in probs()), probs()
+        git("init", "-q", "--bare", str(remote), cwd=tmp)
+        git("remote", "add", "origin", str(remote))
+        git("push", "-q", "origin", "HEAD:refs/heads/main")
+        git("fetch", "-q", "origin")
+        assert probs() == [], probs()
+        rule.write_text('{"changed": 1}\n')
+        assert probs() == ["the rule file differs from its committed version"], probs()
+        git("checkout", "-q", "--", "prereg/prereg.json")
+        (repo / "a.py").write_text("x = 2\n")
+        assert probs() == ["uncommitted changes to a.py"], probs()
+        outside = tmp / "prereg.json"
+        outside.write_text("{}\n")
+        assert "outside the repository" in probs(outside)[0]
+    return "refuses an untracked, unpushed, edited or outside rule file and uncommitted analysis code; accepts committed and pushed"
 
 
 def test_r_change():
@@ -379,13 +430,91 @@ def test_self_tests():
     return "passed: " + ", ".join(out)
 
 
+def test_train_checks():
+    import pandas as pd
+    gt, W, L, ad, pdp = data()
+    args = Namespace(ad_source="synthetic", pd_source="synthetic", pd_max_years=None)
+    tr40 = set(pl.patient_split(len(pdp), fractions=tf.TRAIN_CHECK_FRACTIONS)[0])
+    rng = np.random.RandomState(3)
+    moved = [p if i in tr40 else dict(p, values=rng.uniform(0, 1, p["values"].shape), times=p["times"] * 1.7) for i, p in enumerate(pdp)]
+    old = tf.load_cohorts
+    outs = []
+    try:
+        for cohort in (pdp, moved):
+            tf.load_cohorts = lambda *a, c=cohort, **kw: (gt, W, L, ad, c)
+            buf = StringIO()
+            with redirect_stdout(buf):
+                assert tf.train_checks(args) == 0
+            outs.append(buf.getvalue())
+    finally:
+        tf.load_cohorts = old
+    assert outs[0] == outs[1], "train checks changed when patients outside the 40% train set changed"
+    text = outs[0]
+    for word in ("Huber", "improvement", "persistence", "clock", "refit"):
+        assert word not in text, f"performance text in train checks: {word}"
+    assert not scan(text) and not any(str(p["patient_id"]) in text for p in ad + pdp), "id-like text in train checks"
+    out = json.loads(text.split("[TRAIN CHECKS JSON]")[1])
+    sel = np.concatenate([pdp[i]["values"] for i in sorted(tr40)])
+    assert abs(out["pd_train40"]["zero_share"] - (sel == 0).mean()) < 1e-12 and out["pd_train40"]["n_patients"] == len(tr40)
+    assert tf.coarse([1] * 20 + [2] * 3, 1) == {"values": [1.0], "probs": [1.0]}, "a small bin was printed"
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = []
+        for j in range(40):
+            base = rng.normal(0, 1, 82)
+            for t in (0.0, 1.0, 2.0):
+                rows.append(dict({"patient_id": f"HCT_{j}", "time_years": t}, **dict(zip(gt["region_order"], base + rng.normal(0, 0.06, 82)))))
+        hc = Path(tmp) / tf.HC_PPMI_NAME
+        pd.DataFrame(rows).to_csv(hc, index=False)
+        buf = StringIO()
+        with redirect_stdout(buf):
+            tf.train_checks(args, hc_path=hc)
+        h = json.loads(buf.getvalue().split("[TRAIN CHECKS JSON]")[1])["hc_noise"]["all_gaps"]
+    assert abs(h["sigma_w_mad"] - 0.06) < 0.006 and abs(h["sigma_x_mad"] - 0.02) < 0.002, h
+    return (f"identical when every patient outside the 40% set changes; no performance or id text; zero share matches; "
+            f"small bins merged; planted control noise 0.06 recovered as {h['sigma_w_mad']:.4f} (sigma_x {h['sigma_x_mad']:.4f})")
+
+
+CAL_REPORT = pl.BASE_DIR / "results" / "calibration_placeholder" / "calibration_report.json"
+CONTROL_RATE = 0.99
+
+
+def calibrated(key):
+    """The provisional calibration report and, for its chosen statistic and margin at the binding level,
+    the set-B rate of `key` ("differs_B" or "power_B"); (None, None) when there is no report."""
+    if not CAL_REPORT.exists():
+        return None, None
+    rep = json.loads(CAL_REPORT.read_text())
+    if rep["chosen"] is None:
+        return rep, None
+    return rep, rep["levels"][rep["binding_level"]]["pick_rates"][key]["rate"]
+
+
+def control_check(summ, rep, rate, want):
+    """Assert `want` when the calibration gives it at least CONTROL_RATE of the time in the matching cell."""
+    if rep is None:
+        assert summ["verdict"] == tf.NOT_REGISTERED, summ["verdict"]
+        return f"verdict {summ['verdict']!r} (no calibration report at {CAL_REPORT.parent.name})"
+    ch = rep["chosen"]
+    if ch is None:
+        assert summ["verdict"] == tf.NOT_REGISTERED, summ["verdict"]
+        return f"verdict {summ['verdict']!r} (calibration chose no margin)"
+    tag = f"{ch['statistic']} at {ch['margin']} ({rep['status']} calibration, calibrated rate {100 * rate:.1f}%)"
+    if rate >= CONTROL_RATE:
+        assert summ["verdict"] == want, f"verdict {summ['verdict']!r}, expected {want!r} with {tag}"
+        return f"verdict {want!r} with {tag}"
+    return f"NOT ASSERTED: calibrated rate below {100 * CONTROL_RATE:.0f}%; verdict {summ['verdict']!r} with {tag}"
+
+
 def test_transfer_end_to_end_ids():
+    """Also W1a: the fixture's PD follows a different rule (a/k x2.29), so with a calibration report the
+    verdict must be "useful but rule differs" when the calibration gives that at least 99% of the time."""
     gt, W, L, ad, pdp = data()
     ids = [str(p["patient_id"]) for p in ad + pdp]
     env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE")
+    rep, rate = calibrated("differs_B")
     with tempfile.TemporaryDirectory() as tmp:
         base = [sys.executable, "pipeline.py", "--mode", "transfer", "--ad-source", "synthetic", "--pd-source", "synthetic",
-                "--n-null", "1", "--n-refit", "2", "--results-dir", tmp]
+                "--n-null", "1", "--n-refit", "2", "--results-dir", tmp] + (["--calibration", str(CAL_REPORT)] if rep else [])
         r0 = subprocess.run(base, cwd=HERE, capture_output=True, text=True, env=env)
         assert r0.returncode == 1 and "missing" in r0.stdout, "transfer ran without prereg.json"
         r1 = subprocess.run(base + ["--write-prereg"], cwd=HERE, capture_output=True, text=True, env=env)
@@ -402,7 +531,40 @@ def test_transfer_end_to_end_ids():
         summ = json.loads(texts["summary.json"])
         Path(HERE.parent / "baseline" / "e2e_transfer_stdout.txt").write_text(r2.stdout)
         Path(HERE.parent / "baseline" / "e2e_summary.md").write_text(texts["summary.md"])
-    return f"refused without prereg; ran after; primary={summ['primary_label']}; no id in stdout or {len(texts) - 1} result files"
+    ctl = control_check(summ, rep, rate, "useful but rule differs")
+    return f"refused without prereg; ran after; primary={summ['primary_label']}; no id in stdout or {len(texts) - 1} result files; {ctl}"
+
+
+def test_same_rule_control():
+    """W1b: PD built with the AD rule itself, the calibration's strong 'same' cell (true k, a from the
+    params file, c of the binding level, the params' PD block, PD seeds, 100 patients), AD from the
+    fixture, then the full registered transfer run in process. The cohort seed below was fixed before
+    this control was first run and is not changed after seeing a result."""
+    import calibrate as cb
+    rep, rate = calibrated("power_B")
+    if rep is None or rep["chosen"] is None:
+        return "SKIPPED: no calibration report with a chosen margin"
+    P = json.loads((HERE / "calibration_params.json").read_text())
+    gt, W, L, ad, _ = data()
+    seed_idx = [gt["region_order"].index(r) for r in gt["PD"]["seeds"]]
+    c = rep["levels"][rep["binding_level"]]["level"]["c"]
+    pdp = cb.simulate_cohort(np.random.RandomState(cb.seed_of(P["seed"], "control", "same-rule")), L, P["pd"], P["true_rule"], c,
+                             seed_idx, P["pd"]["n_patients"])
+    old = tf.load_cohorts
+    tf.load_cohorts = lambda *a, **kw: (gt, W, L, ad, pdp)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = lambda w: Namespace(ad_source="synthetic", pd_source="synthetic", n_null=1, n_refit=2, write_prereg=w,
+                                       pd_max_years=None, results_dir=tmp, calibration=str(CAL_REPORT))
+            assert quiet(tf.run, args(True)) == 0, "rule file not written"
+            assert quiet(tf.run, args(False)) in (0, None), "transfer run failed"
+            summ = json.loads((Path(tmp) / "summary.json").read_text())
+    finally:
+        tf.load_cohorts = old
+    s = summ["shared"]
+    ctl = control_check(summ, rep, rate, "shared rule supported")
+    return (f"same rule planted (k {P['true_rule']['k']}, a {P['true_rule']['a']}, c {c:.3f}); gate {summ['gate_label']}; "
+            f"G {s['G']:+.4f} [{s['G_ci'][0]:+.4f}, {s['G_ci'][1]:+.4f}]; {ctl}")
 
 
 def test_real_ad_margin_wiring():
@@ -449,8 +611,8 @@ def test_default_run_identical():
 
 
 TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_shared_stats, test_verdict, test_registration_requirements,
-         test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
-         test_null_worse, test_transfer_end_to_end_ids, test_real_ad_margin_wiring, test_default_run_identical]
+         test_rule_file_tracking, test_train_checks, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
+         test_null_worse, test_transfer_end_to_end_ids, test_same_rule_control, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":
     pick = sys.argv[1:]
