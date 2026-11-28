@@ -52,8 +52,19 @@ Paste the lines with `loaded`, `[SPLIT]`, `Fitted k`, `Test Huber`, `MARGIN GATE
 python seed_scan.py --cohort adni-early --pattern first --n-rewire 99 | python check_paste.py
 ```
 
-## 5. Not built yet
+## 5. Train-only descriptors for the final calibration
 
-- Train-only PD diagnostics (`--train-checks`).
-- Rule file, tag and push (`--write-prereg`). Not to be written until the remaining addendum-2 items are done and the addendum is dated.
+Needs `Pd_atrophy_PPMI.csv` and, for the noise estimate, `Hc_atrophy_PPMI.csv` in `<real>\data\real` (step 2's `--out-dir`). Run once per AD cohort you are considering:
+
+```
+python pipeline.py --mode transfer --ad-source adni-early --pd-source ppmi --train-checks | python check_paste.py
+```
+
+It fits no model and touches no PD test patient. PD descriptors come from the first 40% of the registered permutation, which is training data under both candidate splits; AD descriptors come from its train split; bins under 10 are merged. Paste back the whole `[TRAIN CHECKS]` block and the `[TRAIN CHECKS JSON]` line.
+
+## 6. Not built yet, or not to be run yet
+
+- Signal criterion from healthy controls (not built yet).
+- Final calibration on the pasted descriptors (Claude builds the params file; you run `calibrate.py`).
+- Rule file (`--write-prereg --prereg-path prereg/prereg.json`), commit, push, `git fetch`. Not to be written until the remaining addendum-2 items are done and the addendum is dated. A real evaluation run refuses unless the rule file is committed, pushed and unchanged, and the analysis code has no uncommitted changes.
 - The transfer run itself.

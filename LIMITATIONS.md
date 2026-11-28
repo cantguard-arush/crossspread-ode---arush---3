@@ -8,6 +8,7 @@ Offline benchmark on retrospective data. Nothing here is a diagnostic or a predi
 - Model A has no seed region: each patient starts from their own first scan. The striatum can only show up in the separate seed scan (`seed_scan.py`).
 - The model does not conserve burden: the growth term adds it. Only the learned neural correction is conservative.
 - On real AD (full 544 cohort, held out, t>0) the connectome term alone adds almost nothing over persistence (NDM +0.11%) while FKPP adds +3.53%. The forecast may rest on local growth rather than spread along the connectome. The k = 0 ablation is planned to check this.
+- The transfer run reports two NDM arms (the AD k with a = 0, zero-shot and with its own PD speed) and the paired difference clock_only minus ndm_clock. They describe what the growth term adds; they are not part of the verdict.
 - Optimizer precision at these effect sizes (Adam, learning rate 0.01, linear k and a) has not been checked yet.
 - Clipping burden at 0 makes zero regions free points for persistence and biases the fitted speed; a clipped-noise test already reports the bias.
 
@@ -18,6 +19,8 @@ Offline benchmark on retrospective data. Nothing here is a diagnostic or a predi
 - "Shared rule supported" means only this: no shape difference as large as a/k x2.29 was found, at the error rate the calibration measured. It does not mean the biology is identical. The calibration report also states the smallest a/k difference the test detects 80% of the time; smaller differences can go unseen.
 - The calibration simulates cohorts that follow FKPP exactly, with assumed counts, gaps, noise and speeds. Real data follow neither rule exactly, and a PD refit can win by absorbing a misfit both diseases share. Its error rates hold for the simulated world, not as guarantees on real data.
 - At PPMI size the criterion may not separate the rules at all. The calibration then says so before any PD test result exists, and the honest outcome is "inconclusive (interval)" at best.
+- The placeholder calibration's margin level (c = 1.0, gain over persistence about 62-77%) is far stronger than the real AD in-domain gain (3.5%). At the two weak levels (true gain about 2% and 6%) almost every simulated cohort stopped at the gate, so the margin was barely tested there. The final calibration chooses the margin at the level matched to the PD-train descriptors.
+- Healthy-control noise (`--train-checks`) is estimated from controls who also define the w-score reference, so it is in-sample and may slightly understate the noise.
 - The margin set from placeholder parameters is provisional. The registered margin comes from a final calibration on train-only descriptors after the code freeze.
 - The bootstrap confidence interval resamples PD test patients only, with k, a and c held fixed. It is conditional on the fits and on one seed-42 split.
 - The per-patient speed arm restarts its forecast from the second scan and is compared with that scan carried forward. The primary arm still starts from the first scan.
