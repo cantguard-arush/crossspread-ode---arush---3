@@ -1716,7 +1716,9 @@ if __name__ == "__main__":
                               "(never mixed within one run)")
     parser.add_argument("--mode", choices=["standard", "transfer"], default="standard")
     parser.add_argument("--ad-source", choices=["synthetic", "real", "adni", "adni-early"], default=None)
-    parser.add_argument("--pd-source", choices=["synthetic", "ppmi"], default=None)
+    parser.add_argument("--pd-source", choices=["synthetic", "ppmi", "ppmi-hc"], default=None,
+                        help="ppmi-hc runs the same transfer test on PPMI healthy controls (negative control; "
+                             "needs prep_ppmi.py --export-controls); it has its own rule file")
     parser.add_argument("--enforce-margin", action="store_true")
     parser.add_argument("--n-null", type=int, default=20)
     parser.add_argument("--n-refit", type=int, default=100)

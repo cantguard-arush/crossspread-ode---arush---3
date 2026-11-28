@@ -1875,6 +1875,9 @@ def main(input_dir=None, out_dir=None, ground_truth=None, allow_placeholders=Fal
     print(f"  harmonised and must not be concatenated.")
     covariates = ["age_at_scan", "sex"] + (["icv"] if icv else [])
     print(f"  [MANIFEST] {write_manifest(path, 'prep_ppmi.py', {'covariates': covariates, 'icv': icv, 'export_controls': export_controls}, roles.values())}")
+    if export_controls:
+        hc_opts = {'covariates': covariates, 'icv': icv, 'export_controls': True, 'cohort': 'healthy controls, 2+ scans'}
+        print(f"  [MANIFEST] {write_manifest(Path(out_dir) / HC_CSV_NAME, 'prep_ppmi.py', hc_opts, roles.values())}")
     return 0
 
 
@@ -1982,6 +1985,10 @@ def self_test():
         assert list(hc.columns) == expected and not hc.isnull().values.any(), "control export schema or NaNs"
         assert (hc["patient_id"].value_counts() >= 2).all(), "control export holds a single-scan subject"
         assert not set(hc["patient_id"]) & set(out["patient_id"]), "a subject is in both the PD and control exports"
+        import json as _json
+        from prep_oasis import file_sha256 as _sha
+        hm = _json.loads((out_dir / (HC_CSV_NAME + ".manifest.json")).read_text())
+        assert hm["output_sha256"] == _sha(out_dir / HC_CSV_NAME) and hm["options"]["cohort"].startswith("healthy"), "control export manifest wrong"
         check_aging_removed()
         import contextlib
         import io

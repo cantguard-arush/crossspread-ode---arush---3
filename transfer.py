@@ -32,7 +32,10 @@ LAM_GRID = [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0]
 SWAPS_PER_EDGE = 10
 PRIMARY = "clock_only"
 PPMI_PD_NAME = "Pd_atrophy_PPMI.csv"
-MANIFEST_FILES = {"adni": "Ad_atrophy_ADNI.csv", "adni-early": "Ad_atrophy_ADNI_early.csv", "ppmi": PPMI_PD_NAME}
+HC_PPMI_NAME = "Hc_atrophy_PPMI.csv"
+PD_FILES = {"ppmi": PPMI_PD_NAME, "ppmi-hc": HC_PPMI_NAME}
+PD_LABELS = {"ppmi": "PPMI PD", "ppmi-hc": "PPMI healthy controls (negative control)"}
+MANIFEST_FILES = {"adni": "Ad_atrophy_ADNI.csv", "adni-early": "Ad_atrophy_ADNI_early.csv", "ppmi": PPMI_PD_NAME, "ppmi-hc": HC_PPMI_NAME}
 STATS = ("hm", "hp", "n", "nr", "sp", "so", "spp", "soo", "spo")
 COMPARISONS = [
     "clock_only vs persistence on PD test (primary)",
@@ -447,7 +450,6 @@ def signal_check(pts, idx, split_name):
     return out
 
 
-HC_PPMI_NAME = "Hc_atrophy_PPMI.csv"
 TRAIN_CHECK_FRACTIONS = (0.40, 0.20)
 
 
@@ -528,7 +530,7 @@ def train_checks(args, hc_path=None):
         assert set(tr40) <= set(pl.patient_split(n, fractions=fr)[0]), "the 40% set is not inside a candidate train split"
     ad_tr = pl.patient_split(len(ad), fractions=SPLIT_FRACTIONS["ad"])[0]
     out = {"pd_n_patients": n, "ad_n_patients": len(ad), "pd_train40": describe(pdp, tr40), "ad_train": describe(ad, ad_tr)}
-    if hc_path is None and args.pd_source == "ppmi":
+    if hc_path is None and args.pd_source in PD_FILES:
         hc_path = pl.REAL_DIR / HC_PPMI_NAME
     out["hc_noise"] = None
     if hc_path is not None and Path(hc_path).exists():
@@ -549,7 +551,7 @@ def train_checks(args, hc_path=None):
               f"mean burden change/yr {d['mean_burden_change_per_year']:+.4f}; baseline mean x {d['baseline_mean_x']:.4f}")
     hc = out["hc_noise"]
     if hc is None:
-        print("  healthy-control noise: no control file" + ("" if args.pd_source == "ppmi" else " (synthetic run)"))
+        print("  healthy-control noise: no control file" + ("" if args.pd_source in PD_FILES else " (synthetic run)"))
     else:
         for k, h in hc.items():
             if h is None or h.get("suppressed"):
@@ -599,7 +601,7 @@ def input_files(ad_source, pd_source):
         files = {"connectome": d / "synthetic_connectome.csv", "ad": d / "Ad_atrophy_longitudinal.csv", "pd": d / "Pd_atrophy_longitudinal.csv"}
     else:
         files = {"connectome": pl.REAL_DIR / "connectome_82region.csv",
-                 "ad": pl.REAL_DIR / (MANIFEST_FILES.get(ad_source) or "Ad_atrophy_real.csv"), "pd": pl.REAL_DIR / PPMI_PD_NAME}
+                 "ad": pl.REAL_DIR / (MANIFEST_FILES.get(ad_source) or "Ad_atrophy_real.csv"), "pd": pl.REAL_DIR / PD_FILES[pd_source]}
     files["ground_truth"] = pl.CONFIG_DIR / "ground_truth_params.json"
     return files
 
@@ -799,10 +801,10 @@ def gate(spec, path):
     return True
 
 
-def load_ppmi(path, region_order):
+def load_ppmi(path, region_order, label="PPMI PD"):
     assert path.exists(), f"{path.name} not found -- run prep_ppmi.py first"
     _, raw = pl.load_atrophy(path, "PD", region_order)
-    pts, _ = pl.atrophy_score_normalize_patients(raw, "PPMI PD")
+    pts, _ = pl.atrophy_score_normalize_patients(raw, label)
     return pts
 
 
@@ -812,10 +814,10 @@ def load_cohorts(ad_source, pd_source, pd_max_years=None):
         gt, W, L, ad, pdp, _, _ = pl.load_and_validate("synthetic")
         pdp = pl.filter_pd_window(pdp, pd_max_years)
         return gt, W, L, ad, pdp
-    assert pd_source == "ppmi", "real AD pairs only with real PD (ppmi)"
+    assert pd_source in PD_FILES, "real AD pairs only with a PPMI cohort (ppmi, or ppmi-hc for the negative control)"
     gt, W, L, ad_raw, _, _, _ = pl.load_and_validate(ad_source)
     ad, _ = pl.atrophy_score_normalize_patients(ad_raw, f"{ad_source} AD")
-    pdp = load_ppmi(pl.REAL_DIR / PPMI_PD_NAME, gt["region_order"])
+    pdp = load_ppmi(pl.REAL_DIR / PD_FILES[pd_source], gt["region_order"], PD_LABELS[pd_source])
     pdp = pl.filter_pd_window(pdp, pd_max_years)
     return gt, W, L, ad, pdp
 

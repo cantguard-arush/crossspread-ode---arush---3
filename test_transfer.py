@@ -383,6 +383,39 @@ def test_rule_file_tracking():
     return "refuses an untracked, unpushed, edited or outside rule file and uncommitted analysis code; accepts committed and pushed"
 
 
+def test_hc_source():
+    import pandas as pd
+    import prep_oasis
+    gt, *_ = data()
+    order = gt["region_order"]
+    rng = np.random.RandomState(5)
+    rows = [dict({"patient_id": f"HCT_{j:02d}", "time_years": t}, **dict(zip(order, rng.normal(-0.5, 1.0, 82)))) for j in range(12) for t in (0.0, 1.0)]
+    df = pd.DataFrame(rows)
+    old_dir = pl.REAL_DIR
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src = tmp / "in.csv"
+        src.write_text("a,b\n1,2\n")
+        df.to_csv(tmp / tf.PPMI_PD_NAME, index=False)
+        df.assign(**{order[0]: df[order[0]] + 0.1}).to_csv(tmp / tf.HC_PPMI_NAME, index=False)
+        for name in (tf.PPMI_PD_NAME, tf.HC_PPMI_NAME):
+            prep_oasis.write_manifest(tmp / name, "prep_ppmi.py", {"covariates": ["age_at_scan", "sex"], "icv": False}, [src])
+        a = quiet(tf.load_ppmi, tmp / tf.HC_PPMI_NAME, order, tf.PD_LABELS["ppmi-hc"])
+        w = df.assign(**{order[0]: df[order[0]] + 0.1})[order].to_numpy()[:2]
+        assert len(a) == 12 and np.allclose(a[0]["values"], np.clip(-w, 0, pl.Z_CAP) / pl.Z_CAP), "control file not converted like PD"
+        pl.REAL_DIR = tmp
+        try:
+            assert tf.input_files("adni", "ppmi-hc")["pd"].name == tf.HC_PPMI_NAME
+            spec = lambda pd_src: tf.prereg_spec(Namespace(ad_source="adni", pd_source=pd_src, n_null=1, n_refit=1))
+            hc, pdx = spec("ppmi-hc"), spec("ppmi")
+            assert hc["prep_manifests"]["pd"]["output_sha256"] == hc["data_sha256"]["pd"] == prep_oasis.file_sha256(tmp / tf.HC_PPMI_NAME)
+            assert hc["data_sha256"]["pd"] != pdx["data_sha256"]["pd"] and tf.mismatched_keys(hc, json.loads(json.dumps(pdx))), \
+                "the control run would pass the PD rule file's gate"
+        finally:
+            pl.REAL_DIR = old_dir
+    return "ppmi-hc loads the control export with the PD transform; its manifest and data hash are its own, so it needs its own rule file"
+
+
 def test_r_change():
     gt, W, L, ad, pdp = data()
     k, a = gt["AD"]["k"], gt["AD"]["a"]
@@ -611,7 +644,7 @@ def test_default_run_identical():
 
 
 TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_shared_stats, test_verdict, test_registration_requirements,
-         test_rule_file_tracking, test_train_checks, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
+         test_rule_file_tracking, test_train_checks, test_hc_source, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_same_rule_control, test_real_ad_margin_wiring, test_default_run_identical]
 
 if __name__ == "__main__":
