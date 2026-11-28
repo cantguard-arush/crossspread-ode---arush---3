@@ -13,15 +13,16 @@ Updated every session. Synthetic work only unless a line says otherwise; real-da
 - NDM arms and the growth-term readout (`3037c1a`). On the fixture, ndm_clock gains +1.38% and the growth term +68.91 points.
 - Full suite on `4af4332`: 20 of 20 passed; pushed to GitHub `main`.
 - PPMI healthy-control source `--pd-source ppmi-hc` for the negative-control run, with its own manifest and rule file.
+- Full suite on `2765e20`: 21 of 21 passed; pushed to GitHub `main`.
+- Signal criterion (`9ec5296`, addendum item 15), approved rule: size and direction, direction only with fewer than 30 controls. On Shaunak's correction the size test uses the unclipped scale u = -w/3 for PD and controls (on fake data with controls near zero, the clipped test let a no-progression PD cohort pass 100% of the time; the unclipped one 5.0%). Placeholder r = 1.015 (clipped would be 1.092); no-progression cohorts pass both tests 0/100. At the weak levels most cohorts are now "inconclusive (signal)" (94/100 at a 2% true gain, about 80/100 at 6%). Margin choice unchanged: G at 0.02.
 - Gate coverage and tracked rule file (`1431d0b`): constants, library versions, code and input hashes in the rule file; real evaluation needs `prereg/prereg.json` committed, pushed and unchanged.
 
 **Next**
-- Healthy-control signal criterion with the "inconclusive (signal)" path: proposal waiting for Shaunak's approval (not built).
 - Code freeze, then the real steps in `RUN_SHEET.md` (counts, train checks), then the final calibration on those descriptors, then both controls re-run with the final margin.
 
 **Waiting on Shaunak / Arush**
 - Real PPMI counts and train-only descriptors.
-- Arush: date addendum 2 (items 1-14) and tell Dr. Raj about the amendment before the rule file is written.
+- Arush: date addendum 2 (items 1-15) and tell Dr. Raj about the amendment before the rule file is written.
 - Q4 (independent timestamp, repo privacy), Q5 (real-run workspace location).
 - Rule file: not written.
 
