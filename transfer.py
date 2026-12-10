@@ -71,7 +71,8 @@ VERDICTS = {
     "partial transfer": "gate label partial; G and E are reported descriptively, no shared-rule verdict",
     "shared rule supported": "gate label transfer, and the shared-rule interval lies entirely on the shared side of the margin",
     "useful but rule differs": "gate label transfer, and the shared-rule interval lies entirely on the refit-is-better side",
-    "inconclusive (interval)": "gate label transfer, and the interval touches or straddles the margin, or E is withheld at its floor",
+    "inconclusive (interval)": "gate label transfer, and the interval touches or straddles the margin, or, with E as the statistic, "
+                               "E is withheld because I_refit or its CI lower bound is at or below the E floor",
 }
 NOT_REGISTERED = "transfer (shared-rule criterion not registered)"
 SIGNAL_RULE = {
@@ -730,7 +731,7 @@ def shared_rule_spec(args):
     if cal is None:
         return None
     rep = cal["report"]
-    return {"statistic": cal["statistic"], "margin": cal["margin"], "e_floor": cal["e_floor"],
+    return {"statistic": cal["statistic"], "margin": cal["margin"], "e_floor": cal["e_floor"], "e_floor_rule": rep.get("e_floor_rule"),
             "calibration_report_sha256": file_sha256_lf(cal["path"]), "calibration_params_sha256": rep.get("params_sha256"),
             "calibration_code_sha256": rep.get("code_sha256"), "calibration_status": rep.get("status"),
             "claim": rep.get("claim"), "plain_result": rep.get("plain_result")}
