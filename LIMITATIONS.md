@@ -34,6 +34,7 @@ Offline benchmark on retrospective data. Nothing here is a diagnostic or a predi
 - There is no stage or duration filter on PPMI unless `--pd-max-years` is used with `--mode transfer`.
 - The distance-only null and the spin test are not built (no region centroids or surface coordinates in config).
 - The stage-matched ADNI cohort (884 patients) is a different cohort from the full one (544), not a subset: it adds MCI patients and keeps only early AD scans. Cross-cohort differences in held-out persistence error are not controlled comparisons.
+- The final calibration simulates AD cohorts with the PPMI healthy-control noise estimate, because no train-only ADNI noise estimate exists (`prep_adni.py` does not export cognitively normal trajectories). This assumes ADNI and PPMI measurement noise are similar (addendum item 18).
 
 ## Status
 
