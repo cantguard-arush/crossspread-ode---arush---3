@@ -2,6 +2,24 @@
 
 Updated every session. Synthetic work only unless a line says otherwise; real-data steps are run by Shaunak from `RUN_SHEET.md`.
 
+## 2026-12-09
+
+**Where the code is.** Local branch `work-day1`. GitHub `main` (CrossSpreadODENew) is at `28f2ef2` (addendum item 16). Later commits are pushed only after the full suite passes on `405eda4`. No tag yet: the code-freeze tag waits for Arush to confirm the tie-break.
+
+**Done this session**
+- Addendum item 16 (`28f2ef2`, pushed): which controls count toward the threshold of 30 (those with a consecutive-scan interval no longer than the PD-train median), and the direction-only fallback. Pushed before any PPMI control count was seen.
+- `check_paste.py` is now an allowlist (`dd85010`): only the approved aggregate formats of run-sheet steps 1, 2a, 2b and 5 pass; counts under 10 print as <10; paths as [path]; a traceback as its last line, message withheld if it holds a number. Fake-line tests and a check that the prep paste-back lines pass.
+- Rule-file wording of the E floor (`a1ef6d6`): "or, with E as the statistic, E is withheld because I_refit or its CI lower bound is at or below the E floor"; the rule that sets the floor is recorded next to its value.
+- Calibration tie-break (`405eda4`, tentative until Arush confirms): power, then x1.5 detection, then x2.29 detection, then G over E, then the smaller margin; the order of the names no longer decides. The placeholder report's choice is unchanged (G at 0.02).
+- Healthy-control run expectation (addendum items 3 and 14, run sheet): inconclusive (signal); if the signal check passes, no transfer.
+- Run sheet: real-run workspace `C:\Users\udaym\Downloads\CrossSpreadODE` with `SCRIPTS`; folder check; step 2 split into 2a and 2b; email of the rule-file hash and commit ID before the PD run.
+- Full suite on `a1ef6d6`: 21 of 21 finished tests passed; stopped before the last test because the tie-break commit needed a new run. Full suite on `405eda4`: see the AI-use log entry.
+
+**Next**
+- Shaunak: the fake-line check of `check_paste.py`, then steps 1 and 2a (copy decision pending), then 2b after Arush dates the addendum, then step 5 from the tagged code.
+- Arush: confirm the tie-break (final statistic is his call), date addendum 2 (items 1-16), tell Dr. Raj before the rule file.
+- Claude: final calibration parameters from the step 5 descriptors.
+
 ## 2026-11-27
 
 **Where the code is.** Local branch `work-day1`. GitHub `main` (CrossSpreadODENew) was at `a03dd58` at the start of this session; everything after it is pushed only after the full suite passes.
