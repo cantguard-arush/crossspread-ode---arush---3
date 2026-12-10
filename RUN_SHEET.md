@@ -50,7 +50,7 @@ Paste back only the two MATCH or DIFFERENT lines.
 
 Set `$env:PPMI` to your PPMI export folder first.
 
-**2a (can run before addendum item 16 is dated; prints no control count).** The fill script asks you which cohort value means healthy control, so it runs without the filter; its category list with row counts stays on your screen only. Afterwards select the `column matches (names only):` block and the last three lines in the window, copy them, and run the `Get-Clipboard` line.
+**2a (only after addendum items 16 and 17 are dated and pushed: the fill script shows cohort category row counts on screen, and the age-precision check prints pooled visit-gap statistics).** The fill script asks you which cohort value means healthy control, so it runs without the filter; its category list with row counts stays on your screen only. Afterwards select the `column matches (names only):` block and the last three lines in the window, copy them, and run the `Get-Clipboard` line.
 
 ```
 $env:PPMI = "<PPMI export folder>"
