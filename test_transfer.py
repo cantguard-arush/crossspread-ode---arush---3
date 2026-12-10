@@ -685,6 +685,24 @@ def zero_noise(line):
     return line
 
 
+def test_tie_break():
+    import calibrate as cb
+    row = lambda st, m, pw, mild, ex: {"statistic": st, "margin": m, "power_A": {"rate": pw},
+                                       "differs_mild_A": {"rate": mild}, "differs_A": {"rate": ex}}
+    full_tie = [row("E", 0.95, 1.0, 0.76, 1.0), row("G", 0.03, 1.0, 0.76, 1.0), row("G", 0.02, 1.0, 0.76, 1.0)]
+    for rows in (full_tie, full_tie[::-1]):
+        pick, tied = cb.pick_pair(rows)
+        assert (pick["statistic"], pick["margin"]) == ("G", 0.02) and len(tied) == 3, "full tie: G, then the smaller margin"
+    pick, tied = cb.pick_pair([row("G", 0.02, 1.0, 0.70, 1.0), row("E", 0.95, 1.0, 0.78, 1.0)])
+    assert pick["statistic"] == "E" and len(tied) == 1, "E detects x1.5 more, so E wins"
+    pick, _ = cb.pick_pair([row("G", 0.02, 0.90, 0.95, 1.0), row("E", 0.90, 1.0, 0.50, 1.0)])
+    assert pick["statistic"] == "E", "power decides first"
+    pick, _ = cb.pick_pair([row("G", 0.02, 1.0, 0.80, 0.90), row("E", 0.90, 1.0, 0.80, 1.0)])
+    assert pick["statistic"] == "E", "x2.29 detection decides after x1.5"
+    assert cb.pick_pair([]) == (None, [])
+    return "full tie -> G 0.02 (either input order); E with higher x1.5 detection -> E; power, then x1.5, then x2.29 decide first"
+
+
 def test_default_run_identical():
     if not (BASELINE / "synthetic_baseline.txt").exists():
         return "SKIPPED: synthetic_baseline.txt not found, default run not compared"
@@ -702,7 +720,7 @@ def test_default_run_identical():
             f"conservation sums below 1e-12 compared as 0)")
 
 
-TESTS = [test_classify, test_gate, test_r_change, test_split_fractions, test_check_paste, test_shared_stats, test_verdict, test_registration_requirements,
+TESTS = [test_classify, test_tie_break, test_gate, test_r_change, test_split_fractions, test_check_paste, test_shared_stats, test_verdict, test_registration_requirements,
          test_rule_file_tracking, test_train_checks, test_hc_source, test_signal_test, test_patient_clock_restart, test_prep_manifests, test_self_tests, test_c_recovery, test_c_identity,
          test_null_worse, test_transfer_end_to_end_ids, test_same_rule_control, test_real_ad_margin_wiring, test_default_run_identical]
 

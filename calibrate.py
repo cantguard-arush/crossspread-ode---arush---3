@@ -30,8 +30,8 @@ How the choice is made:
     have power >= 80% (shared verdict under a shared rule) and false-shared <= 5% (shared verdict under
     the existing a/k difference) on set A. The highest power wins; ties go to the higher rate of
     "useful but rule differs" under the mild a/k difference (set A cohorts of their own), then under
-    the existing difference. Only if those still tie does the order of the names decide, and the
-    report lists the pairs that were still tied.
+    the existing difference, then to G over E, then to the smaller margin (pick_pair). The order of
+    the names never decides. The report lists the pairs still tied after the detection tie-breaks.
   - Weaker signal levels make no choice. They are a false-positive check with the chosen statistic and
     margin, on set B only: shared verdicts under the a/k difference and "differs" verdicts under a
     shared rule must each stay at or below 5%. At weak signal most cohorts stop at the gate (the Nov 4
@@ -287,6 +287,17 @@ def wilson(k, n, z=1.96):
     return [max(0.0, mid - half), min(1.0, mid + half)]
 
 
+def pick_pair(elig):
+    """The (statistic, margin) row chosen among the eligible rows on set A, and the rows tied with it on
+    every detection rate. Order: power, then "useful but rule differs" under the mild a/k difference,
+    then under the existing difference, then G over E, then the smaller margin. Set B never chooses."""
+    if not elig:
+        return None, []
+    det = lambda g: (-g["power_A"]["rate"], -(g["differs_mild_A"]["rate"] or 0.0), -(g["differs_A"]["rate"] or 0.0))
+    pick = sorted(elig, key=lambda g: det(g) + (g["statistic"] != "G", g["margin"]))[0]
+    return pick, [g for g in elig if det(g) == det(pick)]
+
+
 def verdict_of(rec, stat, margin, floor, tf):
     if rec["gate"] == "suppressed":
         return "suppressed"
@@ -353,9 +364,7 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha, sig_recs=None):
         crit = P["criteria"]
         elig = [g for g in grid if ok(g["power_A"], lo=crit["power_min"]) and ok(g["false_shared_A"], hi=crit["false_shared_max"])] \
             if name == P["binding_level"] else []
-        pick = sorted(elig, key=lambda g: (-g["power_A"]["rate"], -(g["differs_mild_A"]["rate"] or 0.0), -(g["differs_A"]["rate"] or 0.0),
-                                           g["statistic"], g["margin"]))[0] if elig else None
-        tied = [g for g in elig if pick and all(g[k]["rate"] == pick[k]["rate"] for k in ("power_A", "differs_mild_A", "differs_A"))]
+        pick, tied = pick_pair(elig)
         confirmed = bool(pick and ok(pick["power_B"], lo=crit["power_min"]) and ok(pick["false_shared_B"], hi=crit["false_shared_max"])
                          and min(pick["power_B"]["n"], pick["false_shared_B"]["n"]) >= crit["min_confirm_n"])
         cells = {}
@@ -375,7 +384,7 @@ def analyse(P, levels, frozen, recs, timing, hashes, params_sha, sig_recs=None):
                     detect.append({"multiplier": m, "differs_B": rate(rs, pick["statistic"], pick["margin"], floor, tf, DIF)})
         hit = [d["multiplier"] for d in detect if ok(d["differs_B"], lo=crit["power_min"])]
         out_levels[name] = {"level": lv, "grid": grid, "pick": {k: pick[k] for k in ("statistic", "margin")} if pick else None,
-                            "pick_rates": pick, "tied_by_name": [[g["statistic"], g["margin"]] for g in tied] if len(tied) > 1 else [],
+                            "pick_rates": pick, "tied_after_detection": [[g["statistic"], g["margin"]] for g in tied] if len(tied) > 1 else [],
                             "confirmed_on_B": confirmed, "cells": cells, "detect": detect,
                             "smallest_multiplier_detected_80": min(hit) if hit else None}
     ok = lambda r, hi: r["rate"] is not None and r["rate"] <= hi
@@ -458,7 +467,8 @@ def write_report(rep, out):
             continue
         L += [f"pick on set A: {json.dumps(lv['pick'])}; confirmed on set B: {lv['confirmed_on_B']}; "
               f"smallest a/k multiplier detected 80%: {lv['smallest_multiplier_detected_80']}"
-              + (f"; still tied after the tie-breaks, decided by name: {lv['tied_by_name']}" if lv["tied_by_name"] else ""), "",
+              + (f"; still tied after the detection tie-breaks, decided by G over E, then the smaller margin: {lv['tied_after_detection']}"
+                 if lv.get("tied_after_detection") else ""), "",
               "| stat | margin | power A | false-shared A | differs A | differs mild A | power B | false-shared B | differs B | false-shared mild B | differs mild B |",
               "|---|---|---|---|---|---|---|---|---|---|---|"]
         for g in lv["grid"]:
