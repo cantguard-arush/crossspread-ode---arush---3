@@ -493,11 +493,23 @@ def test_check_paste():
     planted = {"PPMI3001": 1, "OAS30001": 2, "002_S_0295": 3, "AD_042": 4, "PD_007": 5}
     for pid in planted:
         assert scan(f"line one\nsubject {pid} here"), f"{pid} not caught"
+    import check_paste
+    fake = check_paste.self_test()
     r = subprocess.run([sys.executable, "check_paste.py"], cwd=HERE, input="x\nPPMI3001\n", capture_output=True, text=True)
     assert r.returncode == 1 and "PPMI3001" not in r.stdout + r.stderr, "scrubber echoed the id or passed it"
-    r = subprocess.run([sys.executable, "check_paste.py"], cwd=HERE, input="fine\n", capture_output=True, text=True)
-    assert r.returncode == 0 and r.stdout == "fine\n", "clean text not passed through unchanged"
-    return f"{len(ID_PATTERNS)} patterns; 5 planted ids caught and not echoed; clean text passes through"
+    r = subprocess.run([sys.executable, "check_paste.py"], cwd=HERE, input="free text\n  PD patients with 3+ scans: 2\n",
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.splitlines()[:2] == ["[line withheld]", "  PD patients with 3+ scans: <10"], r.stdout
+    # the paste-back lines of the real prep format pass, from prep_ppmi.py's synthetic self-test output
+    env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE", PYTHONIOENCODING="utf-8")
+    prep = subprocess.run([sys.executable, "prep_ppmi.py", "--self-test"], cwd=HERE, capture_output=True, env=env)
+    out, _, _, _ = check_paste.filter_text(prep.stdout.decode("utf-8"))
+    for want in ("[DIAGNOSTICS] after dropping incomplete rows", "  PD patients with 2+ scans:", "  PD patients with 3+ scans:",
+                 "  Region-timepoints at burden x = 0", "  Region-pairs at x = 0 in both", "  Subject funnel:",
+                 "    5. Patients with 2+ PD scans in the saved file:", "controls with 2+ scans",
+                 "  Control subjects with 2+ scans and complete w-scores:"):
+        assert any(s.startswith(want) or want in s for s in out if s != check_paste.WITHHELD), f"paste-back line withheld: {want}"
+    return f"{len(ID_PATTERNS)} id patterns; {fake}; ids not echoed; counts under 10 masked; prep paste-back lines pass"
 
 
 def test_self_tests():
