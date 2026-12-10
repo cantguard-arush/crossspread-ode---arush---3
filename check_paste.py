@@ -3,7 +3,8 @@
 Usage: cmd /c "python <script> ... 2>&1 | python check_paste.py"
 
 A line passes only if it matches one of the approved aggregate formats below, which are the
-exact print formats of RUN_SHEET.md steps 1, 2a, 2b and 5. Every other line prints as
+exact print formats of RUN_SHEET.md steps 1 (prep_adni.py), 2a (fill_ppmi_columns.py and
+prep_ppmi.py --check-age-precision), 2b (prep_ppmi.py) and 5 (pipeline.py --train-checks). Every other line prints as
 "[line withheld]". Inside an approved line, any count under 10 prints as "<10", and a percentage
 on the same line as a masked count prints as "--". File paths print as "[path]". A Python
 traceback is reduced to its last line; that line's message is withheld if it holds a digit or
@@ -34,8 +35,36 @@ HK = r"(?:all_gaps|gaps_up_to_pd_median)"
 FORMATS = [
     # layout
     r"", r"[=#\-]{3,}",
+    # status lines with no number, quote or bracket (prep_adni.py, prep_ppmi.py)
+    r" *\[(?:OK|STOP|FLAG|WARNING)\] [^0-9'\"\[\]{}]*",
     # step 1: the two hash comparisons
     r"Ad_atrophy_ADNI(?:_early)?\.csv (?:MATCH|DIFFERENT)",
+    # step 1: prep_adni.py counts
+    r"\[STEP 4 setup\] Dates and covariates",
+    r"\[STEP \d{1,2}\] Age/sex-adjusted w-scores \(fit on (?P<n1>\d+) control scans\)",
+    r"  \[OK\] All 82 regions mapped to 82 distinct (?:ST )?columns",
+    r"  Controls \(dx == \d+\): (?P<n1>\d+) scans, (?P<n2>\d+) subjects",
+    r"  AD \(dx == \d+\): (?P<n1>\d+) scans \(direct: (?P<n2>\d+), forward-filled: (?P<n3>\d+)\)",
+    r"\[DIAGNOSTICS\] \(window = \+/-\d+ days, after dropping incomplete rows\)",
+    r"  AD patients with >=1 scan: (?P<n1>\d+)",
+    r"  AD patients with 2\+ scans: (?P<n1>\d+)",
+    r"  AD scans: direct = (?P<n1>\d+), forward-filled = (?P<n2>\d+)",
+    r"\[STAGE-MATCHED COHORT\] window = \d+(?:\.\d+)? yr after first AD diagnosis",
+    r"  MCI-labelled scans \(direct match only\): +(?P<n1>\d+)",
+    r"  AD-labelled scans within the window: +(?P<n1>\d+) of (?P<n2>\d+) AD-labelled",
+    r"  scans in both classes \(MCI and early-AD\): +(?P<n1>\d+)",
+    r"  total scans selected: +(?P<n1>\d+)",
+    r"\[STAGE-MATCHED FUNNEL\]",
+    r"  1\. Scans retained: +(?P<n1>\d+)",
+    r"     of which (?:MCI|early AD): +(?P<n1>\d+)",
+    r"  2\. Patients with >=1 scan: +(?P<n1>\d+)",
+    r"  3\. Patients with 2\+ timepoints \(usable by model\): +(?P<n1>\d+) \((?P<p1>[\d.]+)% of stage 2\)",
+    r"  4\. Scans belonging to those patients: +(?P<n1>\d+)",
+    r"  1\. Subjects in FSVER [\w .\-]+? imaging cohort: +(?P<n1>\d+)",
+    r"  2\. Subjects ever AD-labeled: +(?P<n1>\d+) \((?P<p1>[\d.]+)% of stage 1\)",
+    r"  4\. \.\.\.with 2\+ AD-labeled scans in the saved file: +(?P<n1>\d+) \((?P<p1>[\d.]+)% of stage 2\)",
+    r"  Retention \(AD patients with 2\+ scans / AD patients with >=1 scan\):",
+    r"    (?:OASIS-3|ADNI): +(?P<n1>\d+) / (?P<n2>\d+) = (?P<p1>[\d.]+)%",
     # step 2a: column fill (names only)
     r"column matches \(names only\):",
     r"  \w+ +NOT FOUND",
@@ -82,7 +111,7 @@ FORMATS = [
     r"  Subject funnel:",
     r"    1\. Subjects with retained imaging: +(?P<n1>\d+)",
     r"    2\. Subjects ever PD-labelled: +(?P<n1>\d+) \((?P<p1>[\d.]+)% of stage 1\)",
-    r"    3\. \.\.\.of which with 2\+ scans \(any label\): +(?P<n1>\d+) \((?P<p1>[\d.]+)% of stage 2\)",
+    r" {2,4}3\. \.\.\.of which with 2\+ scans \(any label\): +(?P<n1>\d+) \((?P<p1>[\d.]+)% of stage 2\)",
     r"    4\. Patients with >=1 PD scan in the saved file: (?P<n1>\d+)",
     r"    5\. Patients with 2\+ PD scans in the saved file: (?P<n1>\d+) \((?P<p1>[\d.]+)% retention\)",
     r"  EXPECTED FINAL n \(what pipeline\.py will load, single-timepoint",
@@ -281,6 +310,48 @@ def self_test():
     for label, line, want in cases:
         got, _, _, _ = filter_text(line)
         assert got == [want], f"{label}: got {got!r}, want {want!r}"
+    # one fake line for every approved format of prep_adni.py, fill_ppmi_columns.py and --check-age-precision
+    same = [
+        "[STEP 4 setup] Dates and covariates", "[STEP 4] Age/sex-adjusted w-scores (fit on 812 control scans)",
+        "  [OK] All 82 regions mapped to 82 distinct ST columns", "      [OK] RID confirmed as the join key",
+        "  [STOP] Too few controls to fit a reliable adjusted w-score.",
+        "  Controls (dx == 1): 812 scans, 301 subjects", "  AD (dx == 3): 640 scans (direct: 600, forward-filled: 40)",
+        "[DIAGNOSTICS] (window = +/-90 days, after dropping incomplete rows)", "  AD patients with >=1 scan: 330",
+        "  AD patients with 2+ scans: 244", "  AD scans: direct = 590, forward-filled = 38",
+        "  Region-timepoints with negative w-score (MORE atrophy than controls): 40000 / 51000 (78.4%)",
+        "[STAGE-MATCHED COHORT] window = 2.0 yr after first AD diagnosis", "  MCI-labelled scans (direct match only):     1500",
+        "  AD-labelled scans within the window:        400 of 640 AD-labelled", "  scans in both classes (MCI and early-AD):   12",
+        "  total scans selected:                       1888", "[STAGE-MATCHED FUNNEL]",
+        "  1. Scans retained:                                 1850", "     of which MCI:                                   1450",
+        "     of which early AD:                              400", "  2. Patients with >=1 scan:                         950",
+        "  3. Patients with 2+ timepoints (usable by model):  884 (93.1% of stage 2)",
+        "  4. Scans belonging to those patients:              1784", "[STEP 7] Subject funnel",
+        "  1. Subjects in FSVER FreeSurfer 7.x imaging cohort:        2100",
+        "  2. Subjects ever AD-labeled:                       420 (20.0% of stage 1)",
+        "  3. ...of which with 2+ scans (any label):           380 (90.5% of stage 2)",
+        "  4. ...with 2+ AD-labeled scans in the saved file:   244 (58.1% of stage 2)",
+        "  Retention (AD patients with 2+ scans / AD patients with >=1 scan):", "    OASIS-3: 100 / 150 = 66.7%",
+        "    ADNI:    244 / 330 = 73.9%", "[SAVED] [path]", "  330 rows x 84 columns", "  [MANIFEST] [path]",
+        "column matches (names only):", "  patno                    PATNO          in Participant_Status_09Aug2026.csv",
+        "  icv                      NOT FOUND", "still placeholders: icv", "all 14 entries filled",
+        "keep this filled file out of any AI tool's folder",
+        "[AGE PRECISION] group-level numbers only", "  age_at_visit values: 9420 (missing or non-numeric: 12)",
+        "  share with a fractional part: 99.9%", "  distinct decimal places: 2", "    1 decimal places: 99.95% of values",
+        "  gaps between consecutive visits, years (n=6100): median 1.000, quartiles 0.900 to 1.100",
+        "  gaps of zero or less: 14", "  no subject has two visits with an age, so no gaps",
+        "[STOP] No usable input directory. Pass --input-dir."]
+    got, n_pass, n_held, _ = filter_text("\n".join(same))
+    assert got == same and n_held == 0, [(a, b) for a, b in zip(same, got) if a != b]
+    changed = [("wrote C:\\Users\\x\\SCRIPTS\\prep_ppmi_filled.py", "wrote [path]"),
+               ("  AD patients with 2+ scans: 7", "  AD patients with 2+ scans: <10"),
+               ("  Controls (dx == 1): 40 scans, 9 subjects", "  Controls (dx == 1): 40 scans, <10 subjects"),
+               ("    ADNI:    8 / 330 = 2.4%", "    ADNI:    <10 / 330 = --%"),
+               ("  0: 'PD': 1840", WITHHELD), ("  Timepoints per patient: min=1, max=9, mean=2.8", WITHHELD),
+               ("  Observed values of the ON/OFF marker (counts): {'OFF': 55, 'ON': 38}", WITHHELD),
+               ("  [STOP] Could not map 3 regions:", WITHHELD)]
+    for line, want in changed:
+        got, _, _, _ = filter_text(line)
+        assert got == [want], (line, got)
     # the share of age values: under 10 values is masked once the total is known
     got, _, _, _ = filter_text("  age_at_visit values: 1000 (missing or non-numeric: 3)\n    3 decimal places: 0.2% of values\n"
                                "    1 decimal places: 99.8% of values")
@@ -298,7 +369,7 @@ def self_test():
     assert json.loads(got[0])["hc_all"]["n_patients"] == "<10" and json.loads(got[0])["pd_n_patients"] == 120, got
     for bad in ({"patient_id": "PPMI3001"}, {"pd_train40": {"note": "free text"}}, {"pd_n_patients": "12"}):
         assert filter_text(json.dumps(bad))[0] == [WITHHELD], bad
-    return f"{len(cases) + 6} fake-line cases pass"
+    return f"{len(cases) + len(same) + len(changed) + 6} fake-line cases pass"
 
 
 def main():
